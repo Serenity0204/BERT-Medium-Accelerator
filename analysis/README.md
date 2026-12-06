@@ -26,3 +26,15 @@ To select an older log or also display the chart in a desktop window, run the pl
 analysis/.venv/bin/python analysis/plot_op_cycles.py path/to/uart.log
 analysis/.venv/bin/python analysis/plot_op_cycles.py --show
 ```
+
+## Offline graph fusion
+
+From the repository root, regenerate the fully fused model. The rewriter finds fusion groups by operator type and tensor connections.
+
+```bash
+analysis/rewrite_bert_graph.sh Platform/sw/models/bert_medium_int8.tflite Platform/sw/models/bert_all_fusions.tflite
+```
+
+Pass `--header PATH.h` to export the converted header required for submission.
+
+See the matching and rewrite steps in [Graph rewriter implementation](graph_rewrite.md).

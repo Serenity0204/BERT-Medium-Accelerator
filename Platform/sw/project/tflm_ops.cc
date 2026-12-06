@@ -1,6 +1,9 @@
 #include "tflm_ops.h"
 
-void tflm_register_project_ops(ProjectOpResolver* resolver) {
+#include "bert_fusions.h"
+
+void tflm_register_project_ops(ProjectOpResolver* resolver)
+{
     resolver->AddAdd();
     resolver->AddBatchMatMul();
     resolver->AddCast();
@@ -19,4 +22,11 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddTanh();
     resolver->AddTranspose();
     resolver->AddRelu();
+
+    auto layer_norm = bert_fusion::RegisterLayerNorm();
+    auto qkv = bert_fusion::RegisterQkv();
+    auto attention = bert_fusion::RegisterAttention();
+    resolver->AddCustom(bert_fusion::kLayerNorm, &layer_norm);
+    resolver->AddCustom(bert_fusion::kQkv, &qkv);
+    resolver->AddCustom(bert_fusion::kAttention, &attention);
 }

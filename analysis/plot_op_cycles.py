@@ -8,7 +8,7 @@ import re
 ANALYSIS_DIR = Path(__file__).resolve().parent
 INFERENCE_HEADER = "=== TFLM Functional Verification ==="
 TABLE_HEADERS = {"Operator Calls Total cycles", "Op,Calls,Total op cycles"}
-ROW = re.compile(r"([A-Z][A-Z0-9_]*)[\s,]+(\d+)[\s,]+(\d+)")
+ROW = re.compile(r"([A-Za-z][A-Za-z0-9_]*)[\s,]+(\d+)[\s,]+(\d+)")
 
 
 def latest_log(log_dir):
