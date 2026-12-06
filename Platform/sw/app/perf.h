@@ -31,7 +31,7 @@ static inline uint64_t perf_get_mcycle64(void) {
 #endif
 }
 
-void perf_print_cycles(uint64_t cycles);
+void perf_print_cycles(uint64_t cycles, int width = 0);
 uint32_t perf_cycles_to_ms(uint64_t cycles);
 void perf_print_time_ms(uint64_t cycles);
 void perf_print_now(void);

@@ -6,6 +6,8 @@ import threading
 import subprocess
 import tempfile
 import socket
+from datetime import datetime
+from pathlib import Path
 import serial.tools.list_ports
 
 DDR_BASE = 0x60000000
@@ -190,6 +192,14 @@ def do_upload(bin_path):
         except OSError:
             pass
 
+def read_uart(ser, log):
+    data = ser.read(ser.in_waiting)
+    log.write(data)
+    text = data.decode("utf-8", "replace")
+    print(text, end="", flush=True)
+    return text
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(1)
@@ -202,15 +212,18 @@ def main():
 
     start_vivado_server()
 
-    with serial.Serial(port, 115200, timeout=0.1) as ser:
+    log_dir = Path(__file__).resolve().parents[2] / "analysis" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / datetime.now().strftime("%Y%m%d-%H%M%S-%f.log")
+
+    with serial.Serial(port, 115200, timeout=0.1) as ser, log_path.open("xb", buffering=0) as log:
         print(f">> Listening on {port} ...")
+        print(f">> UART log: {log_path}")
         captured = ""
 
         while True:
             if ser.in_waiting:
-                text = ser.read(ser.in_waiting).decode("utf-8", "replace")
-                print(text, end="", flush=True)
-                captured += text
+                captured += read_uart(ser, log)
                 if "SYNC" in captured:
                     break
             time.sleep(0.01)
@@ -227,8 +240,7 @@ def main():
         try:
             while not stop_event.is_set():
                 if ser.in_waiting:
-                    sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
-                    sys.stdout.flush()
+                    read_uart(ser, log)
                 time.sleep(0.01)
         except KeyboardInterrupt:
             subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)

@@ -20,6 +20,7 @@ USE_SOFTWARE_CFU ?= 0
 
 APP_EXTRA_SRCS ?=
 APP_DEFINES ?=
+PRINT_OP_DETAILS ?= 0
 
 override TFLM_MODEL_ENABLED := 0
 ifneq ($(strip $(MODEL_FILE)$(MODEL_PROFILE)),)
@@ -70,6 +71,9 @@ DEFINES      += -DTFLM_MODEL_ENABLED=1 \
 endif
 ifeq ($(USE_SOFTWARE_CFU),1)
 DEFINES      += -DCFU_SOFTWARE_DEFINED
+endif
+ifeq ($(PRINT_OP_DETAILS),1)
+DEFINES      += -DPRINT_OP_DETAILS
 endif
 COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-builtin \
                 --param ggc-min-expand=0 --param ggc-min-heapsize=1024000 \
@@ -137,6 +141,7 @@ help:
 	@printf "  TENSOR_ARENA_SIZE=262144\n"
 	@printf "  TARGET_PREFIX=riscv64-unknown-elf\n"
 	@printf "  PROJECT_CONFIG=project.mk\n"
+	@printf "  PRINT_OP_DETAILS=1   Print individual TFLM op timings\n"
 	@printf "\n"
 	@printf "Set MODEL_FILE and MODEL_PROFILE to enable TFLM inference.\n"
 

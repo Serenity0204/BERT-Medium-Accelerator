@@ -415,12 +415,12 @@ TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
   op_params.rhs_cacheable = data.rhs_is_constant_tensor;
 
   // Note we pass RHS args first, LHS args second. See note for Eval.
-  reference_ops::BatchMatMul<int8_t, int32_t>(
+  const bool success = reference_ops::BatchMatMul<int8_t, int32_t>(
       op_params, rhs_shape, tflite::micro::GetTensorData<int8_t>(&rhs),
       lhs_shape, tflite::micro::GetTensorData<int8_t>(&lhs), output_shape,
       tflite::micro::GetTensorData<int8_t>(output));
 
-  return kTfLiteOk;
+  return success ? kTfLiteOk : kTfLiteError;
 }
 
 TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
