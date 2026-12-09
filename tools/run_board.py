@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Non-interactive firmware runner: upload main.bin, press a menu key, capture UART.
+
+Usage: run_board.py <main.bin> [--key t (one key per menu prompt, e.g. ln)] [--until "Total for"] [--timeout 3600] [--log path]
+"""
+import argparse, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Platform" / "sw"))
+import serial  # noqa: E402
+import upload  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("bin")
+    ap.add_argument("--key", default="t")
+    ap.add_argument("--until", default="Total for")
+    ap.add_argument("--timeout", type=float, default=3600)
+    ap.add_argument("--log", default=None)
+    a = ap.parse_args()
+
+    port = upload.find_port()
+    if not port:
+        sys.exit("no serial port")
+    upload.start_vivado_server()
+    log = open(a.log, "wb") if a.log else None
+    with serial.Serial(port, 115200, timeout=0.1) as ser:
+        buf = ""
+        t0 = time.time()
+        while "SYNC" not in buf:
+            d = ser.read(ser.in_waiting or 1)
+            if d:
+                buf += d.decode("utf-8", "replace")
+            if time.time() - t0 > 120:
+                sys.exit("timeout waiting for SYNC (press reset?)")
+        if not upload.do_upload(a.bin):
+            sys.exit("upload failed")
+        ser.write(upload.BOOT_DONE)
+        ser.flush()
+        buf = ""
+        t0 = time.time()
+        sent = False
+        keys_sent = 0
+        prompts = 0
+        done_at = None
+        while True:
+            d = ser.read(ser.in_waiting or 1)
+            if d:
+                if log:
+                    log.write(d)
+                    log.flush()
+                s = d.decode("utf-8", "replace")
+                buf += s
+                sys.stdout.write(s)
+                sys.stdout.flush()
+            # Send one key per new menu prompt ("main>", "lab0>", ...).
+            if not sent and buf.count(">") > prompts:
+                time.sleep(0.2)
+                ser.write(a.key[keys_sent].encode())
+                keys_sent += 1
+                prompts = buf.count(">")
+                sent = keys_sent == len(a.key)
+            if sent and done_at is None and a.until in buf:
+                done_at = time.time()
+            if done_at and time.time() - done_at > 3:
+                break
+            if time.time() - t0 > a.timeout:
+                print("\n[run_board] timeout")
+                break
+
+
+if __name__ == "__main__":
+    main()

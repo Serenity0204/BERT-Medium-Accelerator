@@ -2,74 +2,58 @@
 
 #include <stdio.h>
 
-#include "bert_fusions.h"
 #include "cbo.h"
-#include "cfu.h"
 
 namespace
 {
     constexpr uintptr_t kCacheLine = 32;
+    constexpr int kXWordsPerBank = 4096;   // X buffer: groups * ceil(K / 4) <= 4096
+    constexpr int kMaxChunk = 128;         // tokens per X load
 
-    uint32_t dma_descriptor(NpuBank bank, uint16_t offset, uint16_t words)
+    enum CfgReg : uint32_t
     {
-        return (static_cast<uint32_t>(bank) << 30) |
-               (static_cast<uint32_t>(offset) << 16) | words;
-    }
+        kCfgK,
+        kCfgT,
+        kCfgWStride,
+        kCfgOutStride,
+        kCfgXOffset,
+        kCfgWOffset,
+        kCfgMultiplier,
+        kCfgShift,
+        kCfgOutOffset,
+        kCfgActMin,
+        kCfgActMax,
+    };
 
-    bool valid_transfer(const void* ddr, NpuBank bank, uint16_t offset, uint16_t words)
-    {
-        const unsigned capacity = bank == NpuBank::A ? 1024 : 512;
-        return ddr && (reinterpret_cast<uintptr_t>(ddr) & 3) == 0 &&
-               bank <= NpuBank::C && words != 0 && offset + words <= capacity;
-    }
+    inline uint32_t addr(const void* p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
+    inline void cfg(uint32_t reg, uint32_t value) { npu_op<0x00>(value, reg); }
 
-    bool command_ok(const char* command, uint32_t status)
+    inline void load_w(int buf, bool kmajor, uint32_t w, uint32_t bias)
     {
-        if (status != 0)
+        switch ((kmajor ? 2 : 0) | (buf & 1))
         {
-            printf("NPU %s failed (status %u)\n", command, static_cast<unsigned>(status));
+        case 0: npu_op<0x20>(w, bias); break;
+        case 1: npu_op<0x21>(w, bias); break;
+        case 2: npu_op<0x22>(w, bias); break;
+        default: npu_op<0x23>(w, bias); break;
         }
-        return status == 0;
     }
 
-    void maintain_cache(const void* ddr, uint16_t words, bool clean)
+    inline void run(int buf, uint32_t out, int cols)
     {
-        const uintptr_t address = reinterpret_cast<uintptr_t>(ddr);
-        const uintptr_t last = address + sizeof(uint32_t) * words - 1;
-        for (uintptr_t line = address & ~(kCacheLine - 1);; line += kCacheLine)
-        {
-            if (clean)
-                cbo_clean(reinterpret_cast<const void*>(line));
-            else
-                cbo_invalidate(reinterpret_cast<const void*>(line));
-            if ((last & ~(kCacheLine - 1)) == line) break;
-        }
+        if (buf & 1)
+            npu_op<0x31>(out, cols);
+        else
+            npu_op<0x30>(out, cols);
+    }
+
+    int chunk_tokens(int K)
+    {
+        const int k4 = (K + 3) / 4;
+        const int cap = kXWordsPerBank / k4 * 8;
+        return cap < kMaxChunk ? cap : kMaxChunk;
     }
 } // namespace
-
-bool npu_burst_read(const void* ddr, NpuBank bank, uint16_t offset, uint16_t words)
-{
-    if (!valid_transfer(ddr, bank, offset, words)) return false;
-    maintain_cache(ddr, words, true);
-    return command_ok("BURST_READ", cfu_op4(0, ddr, dma_descriptor(bank, offset, words)));
-}
-
-bool npu_burst_write(void* ddr, NpuBank bank, uint16_t offset, uint16_t words)
-{
-    if (!valid_transfer(ddr, bank, offset, words)) return false;
-    // Preserve dirty bytes outside the DMA range on its boundary cache lines.
-    maintain_cache(ddr, words, true);
-    const uint32_t status = cfu_op4(1, ddr, dma_descriptor(bank, offset, words));
-    maintain_cache(ddr, words, false);
-    return command_ok("BURST_WRITE", status);
-}
-
-bool npu_gemm_run(int rows, int cols, int depth)
-{
-    if (rows < 1 || rows > 32 || cols < 1 || cols > 16 ||
-        depth < 1 || depth > 128) return false;
-    return command_ok("GEMM_RUN", cfu_op4(2, (depth << 16) | (cols << 8) | rows, 0));
-}
 
 bool npu_gemm_enabled()
 {
@@ -80,152 +64,146 @@ bool npu_gemm_enabled()
 #endif
 }
 
-#ifdef TFLM_MODEL_ENABLED
-#include <algorithm>
-
-#include "tensorflow/lite/kernels/internal/common.h"
-
-namespace
+bool npu_gemm_supported(const NpuGemm& g)
 {
-    constexpr int kRows = 32;
-    constexpr int kCols = 16;
-    constexpr int kDepth = 128;
-    constexpr int kTokenBlock = 128;
-
-    alignas(kCacheLine) uint32_t packed_a[kRows / 4 * kDepth];
-    alignas(kCacheLine) uint32_t packed_b[kCols / 4 * kDepth];
-    alignas(kCacheLine) int32_t packed_c[kRows * kCols];
-    int32_t accum[kTokenBlock][kRows];
-
-    int pack_vectors(const int8_t* data, int count, int stride, int depth,
-                     uint32_t* packed, int32_t* sums, bool sum_vectors)
-    {
-        for (int group = 0; group < count; group += 4)
-        {
-            const int lanes = std::min(4, count - group);
-            for (int lane = 0; lane < lanes; ++lane) sums[group + lane] = 0;
-            for (int k = 0; k < depth; ++k)
-            {
-                uint32_t word = 0;
-                for (int lane = 0; lane < lanes; ++lane)
-                {
-                    const int8_t value = data[(group + lane) * stride + k];
-                    word |= static_cast<uint32_t>(static_cast<uint8_t>(value)) << (24 - 8 * lane);
-                    if (sum_vectors) sums[group + lane] += value;
-                }
-                *packed++ = word;
-            }
-        }
-        return (count + 3) / 4 * depth;
-    }
-} // namespace
-
-void npu_pack_qkv_input(const int8_t* input, uint32_t* packed)
-{
-    constexpr int depth = bert_fusion::kWidth;
-    int32_t unused_sums[kCols];
-    for (int k = 0; k < depth; k += kDepth)
-    {
-        for (int col = 0; col < bert_fusion::kTokens; col += kCols)
-        {
-            const int cols = std::min(kCols, bert_fusion::kTokens - col);
-            packed += pack_vectors(input + col * depth + k, cols, depth,
-                                   kDepth, packed, unused_sums, false);
-        }
-    }
-}
-
-static bool matmul_int8(const tflite::FullyConnectedParams& params,
-                        const int8_t* a, const int8_t* b, const int32_t* bias,
-                        int rows, int cols, int depth, int8_t* output,
-                        const uint32_t* packed_input)
-{
-    if (rows <= 0 || cols <= 0 || depth <= 0) return false;
-    const int32_t a_offset = params.weights_offset;
-    const int32_t b_offset = params.input_offset;
-    if (packed_input && (cols != bert_fusion::kTokens ||
-                         depth != bert_fusion::kWidth || a_offset != 0)) return false;
-    for (int row0 = 0; row0 < rows; row0 += kRows)
-    {
-        const int tile_rows = std::min(kRows, rows - row0);
-        for (int token0 = 0; token0 < cols; token0 += kTokenBlock)
-        {
-            const int tokens = std::min(kTokenBlock, cols - token0);
-            for (int j = 0; j < tokens; ++j)
-            {
-                for (int i = 0; i < tile_rows; ++i)
-                    accum[j][i] = bias ? bias[row0 + i] : 0;
-            }
-
-            for (int k0 = 0; k0 < depth; k0 += kDepth)
-            {
-                const int tile_depth = std::min(kDepth, depth - k0);
-                int32_t a_sums[kRows];
-                const int a_words = pack_vectors(a + row0 * depth + k0, tile_rows, depth,
-                                                 tile_depth, packed_a, a_sums, b_offset != 0);
-                if (!npu_burst_read(packed_a, NpuBank::A, 0, a_words)) return false;
-                for (int col0 = 0; col0 < tokens; col0 += kCols)
-                {
-                    const int tile_cols = std::min(kCols, tokens - col0);
-                    int32_t b_sums[kCols];
-                    const uint32_t* b_tile = packed_b;
-                    const int b_words = (tile_cols + 3) / 4 * tile_depth;
-                    if (packed_input)
-                    {
-                        b_tile = packed_input + (k0 / kDepth * (kTokenBlock / kCols) + col0 / kCols) *
-                                                    (kCols / 4 * kDepth);
-                    }
-                    else
-                    {
-                        pack_vectors(b + (token0 + col0) * depth + k0, tile_cols, depth,
-                                     tile_depth, packed_b, b_sums, a_offset != 0);
-                    }
-                    const int c_words = (tile_cols + 3) / 4 * tile_rows * 4;
-                    if (!npu_burst_read(b_tile, NpuBank::B, 0, b_words) ||
-                        !npu_gemm_run(tile_rows, tile_cols, tile_depth) ||
-                        !npu_burst_write(packed_c, NpuBank::C, 0, c_words)) return false;
-
-                    // Restore the zero-point terms for the raw INT8 dot product.
-                    for (int j = 0; j < tile_cols; ++j)
-                    {
-                        const int32_t correction = a_offset ? a_offset * (b_sums[j] + tile_depth * b_offset) : 0;
-                        for (int i = 0; i < tile_rows; ++i)
-                        {
-                            const int c_index = ((j / 4) * tile_rows + i) * 4 + j % 4;
-                            accum[col0 + j][i] += packed_c[c_index] + correction + b_offset * a_sums[i];
-                        }
-                    }
-                }
-            }
-
-            for (int j = 0; j < tokens; ++j)
-            {
-                int8_t* out = output + (token0 + j) * rows + row0;
-                for (int i = 0; i < tile_rows; ++i)
-                {
-                    int32_t value = tflite::MultiplyByQuantizedMultiplier(
-                        accum[j][i], params.output_multiplier, params.output_shift);
-                    value += params.output_offset;
-                    value = std::max(value, params.quantized_activation_min);
-                    out[i] = static_cast<int8_t>(std::min(value, params.quantized_activation_max));
-                }
-            }
-        }
-    }
+    if (!npu_gemm_enabled()) return false;
+    if (!g.x || !g.w || !g.out || g.T < 1 || g.K < 1 || g.K > 2048 || g.N < 1) return false;
+    if (g.x_stride < g.K || g.x_stride > 0xFFFF || g.out_stride < g.N || g.out_stride > 0xFFFF) return false;
+    if (g.w_stride < 1 || g.w_stride > 0xFFFF) return false;
+    if (g.x_offset < -256 || g.x_offset > 255 || g.w_offset < -256 || g.w_offset > 255) return false;
+    if (g.shift < -31 || g.shift > 30 || g.multiplier < 0) return false;
+    if (g.bias && (addr(g.bias) & 3)) return false;
+    if (g.w_kmajor && ((addr(g.w) & 3) || (g.w_stride & 3))) return false;
     return true;
 }
-bool npu_matmul_int8(const tflite::FullyConnectedParams& params,
-                     const int8_t* a, const int8_t* b, const int32_t* bias,
-                     int rows, int cols, int depth, int8_t* output)
+
+void npu_cache_clean()
 {
-    return matmul_int8(params, a, b, bias, rows, cols, depth, output, nullptr);
+#if defined(__riscv)
+    // fence.i walks the data cache and writes back every dirty line.
+    __asm__ volatile("fence.i" ::: "memory");
+#endif
 }
 
-bool npu_qkv_projection_int8(const tflite::FullyConnectedParams& params,
-                             const int8_t* weights, const int32_t* bias,
-                             const uint32_t* packed, int8_t* output)
+void npu_cache_invalidate(const void* p, size_t bytes)
 {
-    return matmul_int8(params, weights, nullptr, bias, bert_fusion::kWidth,
-                       bert_fusion::kTokens, bert_fusion::kWidth, output, packed);
+    if (!bytes) return;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(p) & ~(kCacheLine - 1);
+    const uintptr_t last = (reinterpret_cast<uintptr_t>(p) + bytes - 1) & ~(kCacheLine - 1);
+    for (uintptr_t line = first; line <= last; line += kCacheLine)
+        cbo_invalidate(reinterpret_cast<const void*>(line));
+}
+
+void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
+{
+    const int chunk = chunk_tokens(g.K);
+    const int blocks = (g.N + 15) / 16;
+    for (int t0 = 0; t0 < g.T; t0 += chunk)
+    {
+        const int tokens = g.T - t0 < chunk ? g.T - t0 : chunk;
+        cfg(kCfgK, g.K);
+        cfg(kCfgT, tokens);
+        cfg(kCfgWStride, g.w_stride);
+        cfg(kCfgOutStride, g.out_stride);
+        cfg(kCfgXOffset, static_cast<uint32_t>(g.x_offset) & 0x3FF);
+        cfg(kCfgWOffset, static_cast<uint32_t>(g.w_offset) & 0x3FF);
+        cfg(kCfgMultiplier, g.multiplier);
+        cfg(kCfgShift, static_cast<uint32_t>(g.shift) & 0xFF);
+        cfg(kCfgOutOffset, g.out_offset);
+        cfg(kCfgActMin, g.act_min);
+        cfg(kCfgActMax, g.act_max);
+        if (!x_loaded || g.T > chunk)
+            npu_op<0x10>(addr(g.x + t0 * g.x_stride), (tokens << 16) | g.x_stride);
+
+        const uint32_t out = addr(g.out + t0 * g.out_stride);
+        auto issue_load = [&](int j) {
+            const uint32_t w = g.w_kmajor ? addr(g.w + 16 * j) : addr(g.w + 16 * j * g.w_stride);
+            load_w(j, g.w_kmajor, w, g.bias ? addr(g.bias + 16 * j) : 0);
+        };
+        issue_load(0);
+        if (blocks > 1) issue_load(1);
+        for (int j = 0; j < blocks; ++j)
+        {
+            const int cols = g.N - 16 * j < 16 ? g.N - 16 * j : 16;
+            run(j, out + 16 * j, cols);
+            if (j + 2 < blocks) issue_load(j + 2);
+        }
+    }
+}
+
+bool npu_wait()
+{
+    const uint32_t status = npu_op<0x40>(0, 0);
+    if (status != 0) printf("NPU error flags 0x%x\n", static_cast<unsigned>(status));
+    return status == 0;
+}
+
+bool npu_gemm(const NpuGemm& g)
+{
+    if (!npu_gemm_supported(g)) return false;
+    npu_cache_clean();
+    npu_gemm_issue(g);
+    const bool ok = npu_wait();
+    npu_cache_invalidate(g.out, static_cast<size_t>(g.T - 1) * g.out_stride + g.N);
+    return ok;
+}
+
+void ew_config(int slot, const EwParams& p)
+{
+    const bool addsub = p.mode != EwMode::Mul;
+    const int32_t values[14] = {
+        p.a_offset,
+        p.b_offset,
+        addsub ? p.left_shift : 0,
+        p.a_multiplier,
+        -p.a_shift,
+        p.b_multiplier,
+        -p.b_shift,
+        p.out_shift > 0 ? p.out_shift : 0,
+        p.out_multiplier,
+        p.out_shift < 0 ? -p.out_shift : 0,
+        p.out_offset,
+        p.act_min,
+        p.act_max,
+        static_cast<int32_t>(p.mode),
+    };
+    for (int f = 0; f < 14; ++f)
+        npu_op<0x60>(static_cast<uint32_t>(values[f]), (slot << 4) | f);
+}
+
+#ifdef TFLM_MODEL_ENABLED
+#include "tensorflow/lite/kernels/internal/types.h"
+
+EwParams ew_params_mul(const tflite::ArithmeticParams& p)
+{
+    EwParams e{};
+    e.mode = EwMode::Mul;
+    e.a_offset = p.input1_offset;
+    e.b_offset = p.input2_offset;
+    e.out_multiplier = p.output_multiplier;
+    e.out_shift = p.output_shift;
+    e.out_offset = p.output_offset;
+    e.act_min = p.quantized_activation_min;
+    e.act_max = p.quantized_activation_max;
+    return e;
+}
+
+EwParams ew_params_addsub(const tflite::ArithmeticParams& p, EwMode mode)
+{
+    EwParams e{};
+    e.mode = mode;
+    e.a_offset = p.input1_offset;
+    e.b_offset = p.input2_offset;
+    e.left_shift = p.left_shift;
+    e.a_multiplier = p.input1_multiplier;
+    e.a_shift = p.input1_shift;
+    e.b_multiplier = p.input2_multiplier;
+    e.b_shift = p.input2_shift;
+    e.out_multiplier = p.output_multiplier;
+    e.out_shift = p.output_shift;
+    e.out_offset = p.output_offset;
+    e.act_min = p.quantized_activation_min;
+    e.act_max = p.quantized_activation_max;
+    return e;
 }
 #endif

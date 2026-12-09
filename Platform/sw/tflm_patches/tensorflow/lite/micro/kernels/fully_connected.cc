@@ -124,13 +124,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               filter_data, filter_shape.FlatSize(), unpacked);
           filter_data = unpacked;
         }
-        const bool success = tflite::reference_ops::FullyConnectedInt8Npu(
-            FullyConnectedParamsQuantized(data),
-            tflite::micro::GetTensorData<int8_t>(input), filter_shape,
-            filter_data, tflite::micro::GetOptionalTensorData<int32_t>(bias),
-            tflite::micro::GetTensorShape(output),
-            tflite::micro::GetTensorData<int8_t>(output));
-        return success ? kTfLiteOk : kTfLiteError;
+        if (tflite::reference_ops::FullyConnectedInt8Npu(
+                FullyConnectedParamsQuantized(data),
+                tflite::micro::GetTensorData<int8_t>(input), filter_shape,
+                filter_data, tflite::micro::GetOptionalTensorData<int32_t>(bias),
+                tflite::micro::GetTensorShape(output),
+                tflite::micro::GetTensorData<int8_t>(output))) {
+          return kTfLiteOk;
+        }
       }
       switch (filter->type) {
         case kTfLiteInt8: {

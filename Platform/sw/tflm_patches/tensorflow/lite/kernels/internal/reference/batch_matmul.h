@@ -237,8 +237,6 @@ inline bool BatchMatMul(const FullyConnectedParams& params,
   const int32_t output_activation_max = params.quantized_activation_max;
   TFLITE_DCHECK_LE(output_activation_min, output_activation_max);
 
-  const bool use_npu = std::is_same<T, int8_t>::value &&
-                       std::is_same<AccumT, int32_t>::value && npu_gemm_enabled();
   for (int b0 = 0; b0 < batch_dim0; ++b0) {
     const T* lhs_ptr0 = lhs_data + (b0 * lhs_ext0);
     const T* rhs_ptr0 = rhs_data + (b0 * rhs_ext0);
@@ -252,15 +250,6 @@ inline bool BatchMatMul(const FullyConnectedParams& params,
                      ((b0 * batch_dim1 * batch_dim2) + b1 * batch_dim2 + b2) *
                          lhs_rows * rhs_cols;
 
-        if (use_npu) {
-          if (!npu_matmul_int8(params, reinterpret_cast<const int8_t*>(lhs_ptr2),
-                              reinterpret_cast<const int8_t*>(rhs_ptr2), nullptr,
-                              lhs_rows, rhs_cols, accum_depth,
-                              reinterpret_cast<int8_t*>(out_ptr))) {
-            return false;
-          }
-          continue;
-        }
         for (int j = 0; j < rhs_cols; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {
             AccumT total = 0;
@@ -282,6 +271,78 @@ inline bool BatchMatMul(const FullyConnectedParams& params,
     }
   }
   return true;
+}
+
+// INT8 batch matmul on the NPU, in the op's own orientation:
+//   out[b][t][n] = sum_k (lhs[b][t][k] + input_offset) * (rhs'[b][n][k] + weights_offset)
+// where rhs' is rhs itself when adj_y, else rhs is [K][N] and is read k-major,
+// so no transpose is needed. Returns false when the NPU cannot run it.
+inline bool BatchMatMulInt8Npu(const FullyConnectedParams& params,
+                               const RuntimeShape& lhs_shape, const int8_t* lhs_data,
+                               const RuntimeShape& rhs_shape, const int8_t* rhs_data,
+                               bool adj_y, const RuntimeShape& output_shape,
+                               int8_t* output_data) {
+  const RuntimeShape lhs5 = RuntimeShape::ExtendedShape(5, lhs_shape);
+  const RuntimeShape rhs5 = RuntimeShape::ExtendedShape(5, rhs_shape);
+  const int T = lhs5.Dims(3);
+  const int K = lhs5.Dims(4);
+  const int N = adj_y ? rhs5.Dims(3) : rhs5.Dims(4);
+  if ((adj_y ? rhs5.Dims(4) : rhs5.Dims(3)) != K) return false;
+  int dims[3];
+  for (int d = 0; d < 3; ++d) {
+    const int l = lhs5.Dims(d), r = rhs5.Dims(d);
+    if (l != r && l != 1 && r != 1) return false;
+    dims[d] = l > r ? l : r;
+  }
+  const int lhs_ext[3] = {batch_matmul::extent(lhs5, 0), batch_matmul::extent(lhs5, 1),
+                          batch_matmul::extent(lhs5, 2)};
+  const int rhs_ext[3] = {batch_matmul::extent(rhs5, 0), batch_matmul::extent(rhs5, 1),
+                          batch_matmul::extent(rhs5, 2)};
+
+  NpuGemm g{};
+  g.x_stride = K;
+  g.w_stride = adj_y ? K : N;
+  g.w_kmajor = !adj_y;
+  g.bias = nullptr;
+  g.out_stride = N;
+  g.T = T;
+  g.K = K;
+  g.N = N;
+  g.x_offset = params.input_offset;
+  g.w_offset = params.weights_offset;
+  g.multiplier = params.output_multiplier;
+  g.shift = params.output_shift;
+  g.out_offset = params.output_offset;
+  g.act_min = params.quantized_activation_min;
+  g.act_max = params.quantized_activation_max;
+  g.x = lhs_data;
+  g.w = rhs_data;
+  g.out = output_data;
+  if (!npu_gemm_supported(g)) return false;
+  for (int b0 = 0; b0 < dims[0]; ++b0)
+    for (int b1 = 0; b1 < dims[1]; ++b1)
+      for (int b2 = 0; b2 < dims[2]; ++b2) {
+        NpuGemm h = g;
+        h.x = lhs_data + b0 * lhs_ext[0] + b1 * lhs_ext[1] + b2 * lhs_ext[2];
+        h.w = rhs_data + b0 * rhs_ext[0] + b1 * rhs_ext[1] + b2 * rhs_ext[2];
+        if (!npu_gemm_supported(h)) return false;
+      }
+
+  npu_cache_clean();
+  int8_t* out = output_data;
+  for (int b0 = 0; b0 < dims[0]; ++b0)
+    for (int b1 = 0; b1 < dims[1]; ++b1)
+      for (int b2 = 0; b2 < dims[2]; ++b2) {
+        NpuGemm h = g;
+        h.x = lhs_data + b0 * lhs_ext[0] + b1 * lhs_ext[1] + b2 * lhs_ext[2];
+        h.w = rhs_data + b0 * rhs_ext[0] + b1 * rhs_ext[1] + b2 * rhs_ext[2];
+        h.out = out;
+        npu_gemm_issue(h);
+        out += T * N;
+      }
+  const bool ok = npu_wait();
+  npu_cache_invalidate(output_data, static_cast<size_t>(out - output_data));
+  return ok;
 }
 
 }  // namespace reference_ops

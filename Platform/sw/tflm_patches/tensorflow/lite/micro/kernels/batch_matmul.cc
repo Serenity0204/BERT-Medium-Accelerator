@@ -501,6 +501,28 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     }
   }
 
+  // INT8 on the NPU reads either RHS layout directly, so skip the transpose.
+  if (lhs->type == kTfLiteInt8 && !adj_x && npu_gemm_enabled() &&
+      op_data->quantization != nullptr) {
+    FullyConnectedParams op_params;
+    op_params.input_offset = -op_data->quantization->lhs_zero_point;
+    op_params.weights_offset = -op_data->quantization->rhs_zero_point;
+    op_params.output_offset = op_data->quantization->output_zero_point;
+    op_params.output_multiplier = op_data->quantization->output_multiplier;
+    op_params.output_shift = op_data->quantization->output_shift;
+    op_params.quantized_activation_min =
+        op_data->quantization->output_activation_min;
+    op_params.quantized_activation_max =
+        op_data->quantization->output_activation_max;
+    if (reference_ops::BatchMatMulInt8Npu(
+            op_params, orig_lhs_shape, tflite::micro::GetTensorData<int8_t>(lhs),
+            orig_rhs_shape, tflite::micro::GetTensorData<int8_t>(rhs), adj_y,
+            tflite::micro::GetTensorShape(output),
+            tflite::micro::GetTensorData<int8_t>(output))) {
+      return kTfLiteOk;
+    }
+  }
+
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;
   TfLiteEvalTensor* lhs_tensor = adj_x ? op_data->lhs_transposed_tensor

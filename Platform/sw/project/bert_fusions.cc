@@ -170,7 +170,41 @@ namespace
         int32_t rsqrt_multiplier;
         int rsqrt_shift;
         int scratch;
+        EwParams ew[6];
+        int8_t* gamma_copy;   // word-aligned copies for the elementwise unit
+        int8_t* beta_copy;
+        bool use_ew;
     };
+
+    // Elementwise-unit slots used by LayerNorm.
+    enum LayerNormSlot
+    {
+        kLnSquare,
+        kLnGain,
+        kLnMulMean,
+        kLnOffset,
+        kLnMulX,
+        kLnAdd,
+    };
+
+    // Sum of n INT8 values (n % 4 == 0, word-aligned), two 16-bit lanes at a time.
+    int32_t SumInt8(const int8_t* data, int n)
+    {
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(data);
+        int32_t total = 0;
+        for (int start = 0; start < n / 4; start += 128)
+        {
+            const int end = std::min(n / 4, start + 128);
+            uint32_t lanes = 0;
+            for (int i = start; i < end; ++i)
+            {
+                const uint32_t v = words[i] ^ 0x80808080u;
+                lanes += (v & 0x00FF00FFu) + ((v >> 8) & 0x00FF00FFu);
+            }
+            total += static_cast<int32_t>((lanes & 0xFFFF) + (lanes >> 16)) - 128 * 4 * (end - start);
+        }
+        return total;
+    }
 
     TfLiteStatus LayerNormPrepare(TfLiteContext* ctx, TfLiteNode* node)
     {
@@ -208,12 +242,93 @@ namespace
         d.add = AddSubSquareParams(q[6], q[8], out);
         const double rsqrt_scale = 1.0 / static_cast<double>(sqrtf(q[3].scale) * q[4].scale);
         QuantizeMultiplier(rsqrt_scale, &d.rsqrt_multiplier, &d.rsqrt_shift);
-        return ctx->RequestScratchBufferInArena(ctx, kWidth, &d.scratch);
+        d.ew[kLnSquare] = ew_params_addsub(d.square, EwMode::SquaredDiff);
+        d.ew[kLnGain] = ew_params_mul(d.gamma);
+        d.ew[kLnMulMean] = ew_params_mul(d.mul_mean);
+        d.ew[kLnOffset] = ew_params_addsub(d.subtract, EwMode::Sub);
+        d.ew[kLnMulX] = ew_params_mul(d.mul_x);
+        d.ew[kLnAdd] = ew_params_addsub(d.add, EwMode::Add);
+        d.use_ew = true;
+        for (const auto& e : d.ew) d.use_ew = d.use_ew && ew_supported(e);
+        d.gamma_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
+        d.beta_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
+        TF_LITE_ENSURE(ctx, d.gamma_copy && d.beta_copy &&
+                                (reinterpret_cast<uintptr_t>(d.gamma_copy) & 3) == 0 &&
+                                (reinterpret_cast<uintptr_t>(d.beta_copy) & 3) == 0);
+        std::copy_n(GetTensorData<int8_t>(GetEvalInput(ctx, node, 3)), kWidth, d.gamma_copy);
+        std::copy_n(GetTensorData<int8_t>(GetEvalInput(ctx, node, 4)), kWidth, d.beta_copy);
+        return ctx->RequestScratchBufferInArena(ctx, 5 * kWidth + 4, &d.scratch);
+    }
+
+    bool RowInverse(TfLiteContext* ctx, const LayerNormData& d, int8_t variance, int8_t epsilon,
+                    int8_t* inverse)
+    {
+        const int32_t root_input = reference_integer_ops::AddFunc(variance, epsilon, d.epsilon) -
+                                   d.with_epsilon.zero_point;
+        if (root_input < 0) return false;
+        *inverse = 127;
+        if (root_input != 0)
+        {
+            constexpr int kShift = 20;
+            int32_t multiplier;
+            int shift;
+            GetInvSqrtQuantizedMultiplierExp(root_input, kReverseShift, &multiplier, &shift);
+            const int32_t scaled = MultiplyByQuantizedMultiplier(int32_t{1}, multiplier, shift + kShift);
+            *inverse = Clamp(MultiplyByQuantizedMultiplier(scaled, d.rsqrt_multiplier,
+                                                           d.rsqrt_shift - kShift) +
+                             d.inverse.zero_point);
+        }
+        return true;
+    }
+
+    // LayerNorm with the per-element quantized steps on the elementwise unit.
+    TfLiteStatus LayerNormEvalNpu(TfLiteContext* ctx, TfLiteNode* node)
+    {
+        const auto& d = *static_cast<const LayerNormData*>(node->user_data);
+        const auto* input = GetTensorData<int8_t>(GetEvalInput(ctx, node, 0));
+        const int8_t epsilon = *GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
+        auto* output = GetTensorData<int8_t>(GetEvalOutput(ctx, node, 0));
+        const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->GetScratchBuffer(ctx, d.scratch));
+        auto* squares = reinterpret_cast<int8_t*>((base + 3) & ~uintptr_t{3});
+        int8_t* gain = squares + kWidth;
+        int8_t* mul_mean = gain + kWidth;
+        int8_t* offset = mul_mean + kWidth;
+        int8_t* mul_x = offset + kWidth;
+        TF_LITE_ENSURE(ctx, ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 3) == 0);
+        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
+
+        int gain_key = 1000, offset_key = -1;
+        for (int row = 0; row < kTokens; ++row, input += kWidth, output += kWidth)
+        {
+            const int8_t mean = Mean(SumInt8(input, kWidth), d.x, d.mean);
+            ew_run_scalar_b<kLnSquare>(input, mean, squares, kWidth);
+            const int8_t variance = Mean(SumInt8(squares, kWidth), d.squared, d.variance);
+            int8_t inverse;
+            TF_LITE_ENSURE(ctx, RowInverse(ctx, d, variance, epsilon, &inverse));
+            // gain depends on the row only through inverse, offset through (inverse, mean).
+            if (inverse != gain_key)
+            {
+                ew_run_scalar_a<kLnGain>(inverse, d.gamma_copy, gain, kWidth);
+                gain_key = inverse;
+                offset_key = -1;
+            }
+            const int key = (static_cast<uint8_t>(inverse) << 8) | static_cast<uint8_t>(mean);
+            if (key != offset_key)
+            {
+                ew_run_scalar_a<kLnMulMean>(mean, gain, mul_mean, kWidth);
+                ew_run<kLnOffset>(d.beta_copy, mul_mean, offset, kWidth);
+                offset_key = key;
+            }
+            ew_run<kLnMulX>(input, gain, mul_x, kWidth);
+            ew_run<kLnAdd>(mul_x, offset, output, kWidth);
+        }
+        return kTfLiteOk;
     }
 
     TfLiteStatus LayerNormEval(TfLiteContext* ctx, TfLiteNode* node)
     {
         const auto& d = *static_cast<const LayerNormData*>(node->user_data);
+        if (d.use_ew) return LayerNormEvalNpu(ctx, node);
         const auto* input = GetTensorData<int8_t>(GetEvalInput(ctx, node, 0));
         const int8_t epsilon = *GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
         const auto* gamma = GetTensorData<int8_t>(GetEvalInput(ctx, node, 3));
@@ -259,7 +374,45 @@ namespace
         ArithmeticParams scale, mask, epsilon;
         SoftmaxParams softmax;
         int scratch;
+        // Softmax tables indexed by max_in_row - x (0..255), built from the same
+        // gemmlowp steps as reference_ops::Softmax. Entries past max_index are
+        // below diff_min and contribute nothing.
+        int32_t exp0[256];
+        int32_t accum[256];
+        int max_index;
     };
+
+    void BuildSoftmaxTables(AttentionData& d)
+    {
+        using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, 5>;
+        d.max_index = -1;
+        for (int index = 0; index < 256; ++index)
+        {
+            const int32_t diff = -index;
+            d.exp0[index] = 0;
+            d.accum[index] = 0;
+            if (diff < d.softmax.diff_min) continue;
+            const int32_t rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(
+                diff, d.softmax.input_multiplier, d.softmax.input_left_shift);
+            const auto e = exp_on_negative_values(FixedPointScaledDiff::FromRaw(rescaled));
+            d.exp0[index] = e.raw();
+            d.accum[index] = gemmlowp::Rescale<12>(e).raw();
+            d.max_index = index;
+        }
+    }
+
+    // SaturatingRoundingDoublingHighMul for non-negative operands.
+    inline int32_t HighMulPositive(int32_t a, int32_t b)
+    {
+        const uint64_t ab = static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b);
+        return static_cast<int32_t>((ab + (1u << 30)) >> 31);
+    }
+
+    inline int32_t RoundingShiftPositive(int32_t x, int e)
+    {
+        const int32_t mask = (int32_t{1} << e) - 1;
+        return (x >> e) + ((x & mask) > (mask >> 1) ? 1 : 0);
+    }
 
     TfLiteStatus AttentionPrepare(TfLiteContext* ctx, TfLiteNode* node)
     {
@@ -288,7 +441,122 @@ namespace
         const TfLiteSoftmaxParams params{options["beta"].AsFloat()};
         TF_LITE_ENSURE_STATUS(CalculateSoftmaxParams(ctx, &softmax_in, &softmax_out,
                                                      &params, &d.softmax));
+        BuildSoftmaxTables(d);
         return ctx->RequestScratchBufferInArena(ctx, kTokens, &d.scratch);
+    }
+
+    // Table-driven version of the fused scale, mask, epsilon and softmax steps.
+    // Bit-exact with the reference: the pre-softmax value depends only on the
+    // score and the column's mask value, and each softmax term only on the
+    // distance from the row maximum.
+    bool AttentionEvalTables(const AttentionData& d, const int8_t* scores, int8_t scale,
+                             const int8_t* mask, int8_t epsilon, int8_t* output)
+    {
+        constexpr int kMaxClasses = 4;
+        int8_t class_value[kMaxClasses];
+        uint8_t column_class[kTokens];
+        int classes = 0;
+        for (int i = 0; i < kTokens; ++i)
+        {
+            int c = 0;
+            while (c < classes && class_value[c] != mask[i]) ++c;
+            if (c == classes)
+            {
+                if (classes == kMaxClasses) return false;
+                class_value[classes++] = mask[i];
+            }
+            column_class[i] = c;
+        }
+        static int8_t pre[kMaxClasses][256];
+        for (int c = 0; c < classes; ++c)
+        {
+            for (int v = -128; v < 128; ++v)
+            {
+                const int8_t scaled = Mul(static_cast<int8_t>(v), scale, d.scale);
+                const int8_t masked = reference_integer_ops::AddFunc(scaled, class_value[c], d.mask);
+                pre[c][v + 128] = reference_integer_ops::AddFunc(masked, epsilon, d.epsilon);
+            }
+        }
+
+        // A class whose pre-softmax value does not depend on the score (padding
+        // columns, typically) has one value for every column in it. Those columns
+        // join max and sum as count * accum[max - value] and share one output, so
+        // only the other columns are read per element. This is exact.
+        bool class_const[kMaxClasses];
+        int class_count[kMaxClasses] = {};
+        for (int c = 0; c < classes; ++c)
+        {
+            class_const[c] = true;
+            for (int v = 1; v < 256; ++v) class_const[c] = class_const[c] && pre[c][v] == pre[c][0];
+        }
+        uint8_t var_col[kTokens];
+        int8_t var_pre_class[kTokens];
+        int vars = 0;
+        for (int i = 0; i < kTokens; ++i)
+        {
+            const int c = column_class[i];
+            if (class_const[c])
+                ++class_count[c];
+            else
+            {
+                var_col[vars] = static_cast<uint8_t>(i);
+                var_pre_class[vars++] = static_cast<int8_t>(c);
+            }
+        }
+
+        static int8_t memo_value[256];
+        static uint16_t memo_row[256];
+        std::fill_n(memo_row, 256, 0xFFFF);
+        auto softmax_out = [&](int k, int row, int32_t shifted_scale, int exponent) -> int8_t {
+            if (memo_row[k] != row)
+            {
+                int8_t out = -128;
+                if (k <= d.max_index)
+                {
+                    const int32_t v = RoundingShiftPositive(HighMulPositive(shifted_scale, d.exp0[k]),
+                                                            exponent) - 128;
+                    out = static_cast<int8_t>(std::min<int32_t>(127, std::max<int32_t>(-128, v)));
+                }
+                memo_value[k] = out;
+                memo_row[k] = row;
+            }
+            return memo_value[k];
+        };
+
+        uint8_t index[kTokens];
+        int8_t value[kTokens];
+        for (int row = 0; row < kHeads * kTokens; ++row, scores += kTokens, output += kTokens)
+        {
+            int max_value = -128;
+            for (int j = 0; j < vars; ++j)
+            {
+                value[j] = pre[var_pre_class[j]][scores[var_col[j]] + 128];
+                max_value = std::max<int>(max_value, value[j]);
+            }
+            for (int c = 0; c < classes; ++c)
+                if (class_const[c] && class_count[c]) max_value = std::max<int>(max_value, pre[c][0]);
+            int32_t sum = 0;
+            for (int j = 0; j < vars; ++j)
+            {
+                index[j] = static_cast<uint8_t>(max_value - value[j]);
+                sum += d.accum[index[j]];
+            }
+            for (int c = 0; c < classes; ++c)
+                if (class_const[c] && class_count[c]) sum += class_count[c] * d.accum[max_value - pre[c][0]];
+            int num_bits_over_unit;
+            const int32_t shifted_scale = GetReciprocal(sum, 12, &num_bits_over_unit);
+            const int exponent = num_bits_over_unit + 31 - 8;
+            for (int j = 0; j < vars; ++j)
+                output[var_col[j]] = softmax_out(index[j], row, shifted_scale, exponent);
+            for (int c = 0; c < classes; ++c)
+            {
+                if (!class_const[c] || !class_count[c]) continue;
+                const int8_t out = softmax_out(max_value - pre[c][0], row, shifted_scale, exponent);
+                for (int i = 0; i < kTokens; ++i)
+                    if (column_class[i] == c) output[i] = out;
+            }
+        }
+        return true;
     }
 
     TfLiteStatus AttentionEval(TfLiteContext* ctx, TfLiteNode* node)
@@ -299,6 +567,7 @@ namespace
         const auto* mask = GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
         const int8_t epsilon = *GetTensorData<int8_t>(GetEvalInput(ctx, node, 3));
         auto* output = GetTensorData<int8_t>(GetEvalOutput(ctx, node, 0));
+        if (AttentionEvalTables(d, scores, scale, mask, epsilon, output)) return kTfLiteOk;
         auto* scratch = static_cast<int8_t*>(ctx->GetScratchBuffer(ctx, d.scratch));
         const RuntimeShape row_shape({1, kTokens});
         for (int row = 0; row < kHeads * kTokens; ++row, scores += kTokens, output += kTokens)
@@ -356,9 +625,31 @@ namespace
             TF_LITE_ENSURE_STATUS(status);
             d.params[i] = FullyConnectedParamsQuantized(op_data);
         }
-        return npu_gemm_enabled()
-                   ? ctx->RequestScratchBufferInArena(ctx, kPackedQkvWords * sizeof(uint32_t) + 31, &d.scratch)
-                   : kTfLiteOk;
+        return kTfLiteOk;
+    }
+
+    NpuGemm QkvGemm(const FullyConnectedParams& p, const int8_t* x, const int8_t* w,
+                    const int32_t* bias, int8_t* out)
+    {
+        NpuGemm g{};
+        g.x = x;
+        g.x_stride = kWidth;
+        g.w = w;
+        g.w_stride = kWidth;
+        g.bias = bias;
+        g.out = out;
+        g.out_stride = kWidth;
+        g.T = kTokens;
+        g.K = kWidth;
+        g.N = kWidth;
+        g.x_offset = p.input_offset;
+        g.w_offset = p.weights_offset;
+        g.multiplier = p.output_multiplier;
+        g.shift = p.output_shift;
+        g.out_offset = p.output_offset;
+        g.act_min = p.quantized_activation_min;
+        g.act_max = p.quantized_activation_max;
+        return g;
     }
 
     TfLiteStatus QkvEval(TfLiteContext* ctx, TfLiteNode* node)
@@ -366,30 +657,38 @@ namespace
         const auto& d = *static_cast<const QkvData*>(node->user_data);
         const auto* input = GetEvalInput(ctx, node, 0);
         const auto* activations = GetTensorData<int8_t>(input);
-        uint32_t* packed = nullptr;
         if (npu_gemm_enabled())
         {
-            const uintptr_t scratch = reinterpret_cast<uintptr_t>(ctx->GetScratchBuffer(ctx, d.scratch));
-            packed = reinterpret_cast<uint32_t*>((scratch + 31) & ~uintptr_t{31});
-            npu_pack_qkv_input(activations, packed);
+            NpuGemm g[3];
+            bool supported = true;
+            for (int i = 0; i < 3; ++i)
+            {
+                g[i] = QkvGemm(d.params[i], activations,
+                               GetTensorData<int8_t>(GetEvalInput(ctx, node, 1 + 2 * i)),
+                               GetTensorData<int32_t>(GetEvalInput(ctx, node, 2 + 2 * i)),
+                               GetTensorData<int8_t>(GetEvalOutput(ctx, node, i)));
+                supported = supported && npu_gemm_supported(g[i]);
+            }
+            if (supported)
+            {
+                // One X load serves all three projections.
+                npu_cache_clean();
+                for (int i = 0; i < 3; ++i) npu_gemm_issue(g[i], i > 0);
+                const bool ok = npu_wait();
+                for (int i = 0; i < 3; ++i) npu_cache_invalidate(g[i].out, kTokens * kWidth);
+                TF_LITE_ENSURE(ctx, ok);
+                return kTfLiteOk;
+            }
         }
         for (int i = 0; i < 3; ++i)
         {
             const auto* weights = GetEvalInput(ctx, node, 1 + 2 * i);
             const auto* bias = GetEvalInput(ctx, node, 2 + 2 * i);
             auto* output = GetEvalOutput(ctx, node, i);
-            if (packed)
-            {
-                TF_LITE_ENSURE(ctx, npu_qkv_projection_int8(d.params[i], GetTensorData<int8_t>(weights),
-                                                            GetTensorData<int32_t>(bias), packed, GetTensorData<int8_t>(output)));
-            }
-            else
-            {
-                reference_integer_ops::FullyConnected(d.params[i], GetTensorShape(input),
-                                                      activations, GetTensorShape(weights), GetTensorData<int8_t>(weights),
-                                                      GetTensorShape(bias), GetTensorData<int32_t>(bias), GetTensorShape(output),
-                                                      GetTensorData<int8_t>(output));
-            }
+            reference_integer_ops::FullyConnected(d.params[i], GetTensorShape(input),
+                                                  activations, GetTensorShape(weights), GetTensorData<int8_t>(weights),
+                                                  GetTensorShape(bias), GetTensorData<int32_t>(bias), GetTensorShape(output),
+                                                  GetTensorData<int8_t>(output));
         }
         return kTfLiteOk;
     }

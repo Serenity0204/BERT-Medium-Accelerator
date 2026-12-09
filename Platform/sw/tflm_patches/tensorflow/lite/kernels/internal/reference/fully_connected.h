@@ -28,6 +28,8 @@ limitations under the License.
 namespace tflite {
 namespace reference_ops {
 
+// INT8 fully connected layer on the NPU. Returns false when the NPU cannot run
+// this shape, so the caller falls back to the reference kernel.
 inline bool FullyConnectedInt8Npu(
     const FullyConnectedParams& params, const int8_t* input_data,
     const RuntimeShape& filter_shape, const int8_t* filter_data,
@@ -37,8 +39,26 @@ inline bool FullyConnectedInt8Npu(
   const int batches = FlatSizeSkipDim(output_shape, output_dim_count - 1);
   const int output_depth = output_shape.Dims(output_dim_count - 1);
   const int accum_depth = filter_shape.Dims(filter_shape.DimensionsCount() - 1);
-  return npu_matmul_int8(params, filter_data, input_data, bias_data, output_depth,
-                         batches, accum_depth, output_data);
+  NpuGemm g{};
+  g.x = input_data;
+  g.x_stride = accum_depth;
+  g.w = filter_data;
+  g.w_stride = accum_depth;
+  g.w_kmajor = false;
+  g.bias = bias_data;
+  g.out = output_data;
+  g.out_stride = output_depth;
+  g.T = batches;
+  g.K = accum_depth;
+  g.N = output_depth;
+  g.x_offset = params.input_offset;
+  g.w_offset = params.weights_offset;
+  g.multiplier = params.output_multiplier;
+  g.shift = params.output_shift;
+  g.out_offset = params.output_offset;
+  g.act_min = params.quantized_activation_min;
+  g.act_max = params.quantized_activation_max;
+  return npu_gemm(g);
 }
 
 inline void FullyConnected(

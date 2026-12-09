@@ -1,25 +1,24 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/09/21 19:38:15
-// Design Name: 
-// Module Name: dcache_axiBus_bridge
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
-
-
+// INT8 GEMM accelerator for BERT FULLY_CONNECTED and BATCH_MATMUL.
+//
+// The CPU issues CUSTOM-0 instructions with funct3 = 4. funct7[6:4] selects the
+// operation; funct7[0] picks one of the two W buffers and funct7[1] selects the
+// k-major W layout.
+//
+//   0 CFG    rs1 = value, rs2[3:0] = register       (queued, waits until idle)
+//   1 LOAD_X rs1 = address, rs2 = {rows[23:16], row stride[15:0]}       (queued)
+//   2 LOAD_W rs1 = address, rs2 = bias address or 0                     (queued)
+//   3 RUN    rs1 = output address, rs2[4:0] = valid output columns       (queued)
+//   4 WAIT   returns error flags once the queue is empty and all units idle
+//   5 STATUS returns {queue count, busy flags} at once
+//   6 EW_CFG rs1 = value, rs2 = {slot[6:4], field[3:0]}
+//   7 EW     funct7[3] = 0: push four INT8 pairs rs1, rs2 into slot funct7[2:0]
+//            funct7[3] = 1: pop the oldest four INT8 results
+//
+// Queued commands return as soon as they enter the 16-entry queue, so the CPU
+// only stalls on WAIT or a full queue. The dispatcher starts the head command
+// when its unit is free: W loads alternate between two buffers, so the DMA
+// fills one buffer while the MAC array reads the other.
 module NPU (
     input clk,
     input rst_n,
@@ -36,7 +35,6 @@ module NPU (
 
     // AXI4 Master Interface (M_AXI) //
     // AW Channel
-    //output  [3:0] M_AXI_AWID,
     output wire [31:0] M_AXI_AWADDR,
     output [7:0] M_AXI_AWLEN,
     output [2:0] M_AXI_AWSIZE,
@@ -56,14 +54,11 @@ module NPU (
     input M_AXI_WREADY,
 
     // B Channel
-    //input [3:0] M_AXI_BID,
     input [1:0] M_AXI_BRESP,
-    //input [15:0] M_AXI_BUSER,
     input M_AXI_BVALID,
     output M_AXI_BREADY,
 
     // AR Channel
-    //output  [3:0] M_AXI_ARID,
     output wire [31:0] M_AXI_ARADDR,
     output [7:0] M_AXI_ARLEN,
     output [2:0] M_AXI_ARSIZE,
@@ -91,7 +86,6 @@ module NPU (
     assign M_AXI_AWPROT  = 3'b000;
     assign M_AXI_AWQOS   = 4'b0000;
     assign M_AXI_AWUSER  = 16'h0000;
-    assign M_AXI_WSTRB   = 4'b1111;
     assign M_AXI_ARSIZE  = 3'b010;
     assign M_AXI_ARBURST = 2'b01;
     assign M_AXI_ARLOCK  = 1'b0;
@@ -100,113 +94,299 @@ module NPU (
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
-    localparam IDLE=0, READ=1, WRITE=2, GEMM=3, DONE=4;
-    localparam [1:0] BANK_A=2'd0;
-    reg [2:0] state;
-    reg [1:0] bank;
-    wire command = state == IDLE && NPU_start && funct3_i[2:0] == 3'd4;
-    wire read_command = command && funct7_i[6:0] == 7'd0;
-    wire write_command = command && funct7_i[6:0] == 7'd1;
-    wire gemm_command = command && funct7_i[6:0] == 7'd2;
+    localparam OP_CFG = 3'd0, OP_LX = 3'd1, OP_LW = 3'd2, OP_RUN = 3'd3,
+               OP_WAIT = 3'd4, OP_STATUS = 3'd5, OP_EWCFG = 3'd6, OP_EW = 3'd7;
 
-    // DMA uses rs1 for the DDR address and rs2 for {bank, word offset, word count}.
-    wire [1:0] requested_bank = rs2_i[31:30];
-    wire [13:0] offset = rs2_i[29:16];
-    wire [15:0] count = rs2_i[15:0];
-    wire [16:0] end_word = {3'd0, offset} + {1'b0, count};
-    wire [32:0] end_addr = {1'b0, rs1_i} + {15'd0, count, 2'b00};
-    wire dma_valid = requested_bank != 3 && rs1_i[1:0] == 0 && count != 0 &&
-                     end_word <= (requested_bank == BANK_A ? 17'd1024 : 17'd512) &&
-                     end_addr <= 33'h100000000;
+    // ---------------- configuration ----------------
+    reg [11:0] cfg_k;
+    reg [7:0] cfg_t;
+    reg [15:0] cfg_wstride;
+    reg [15:0] cfg_ostride;
+    reg signed [9:0] cfg_xoff, cfg_woff;
+    reg signed [31:0] cfg_mult;
+    reg signed [7:0] cfg_shift;
+    reg signed [31:0] cfg_zp, cfg_amin, cfg_amax;
+    wire [13:0] k_plus = {2'd0, cfg_k} + 14'd3;
+    wire [9:0] cfg_k4 = k_plus[11:2];
 
-    wire [7:0] rows = rs1_i[7:0];
-    wire [7:0] cols = rs1_i[15:8];
-    wire [7:0] depth = rs1_i[23:16];
-    wire gemm_valid = rows != 0 && rows <= 8'd32 && cols != 0 && cols <= 8'd16 &&
-                      depth != 0 && depth <= 8'd128 && rs1_i[31:24] == 0;
+    // ---------------- command queue ----------------
+    localparam QD = 16;
+    reg [70:0] queue [0:QD-1];
+    reg [3:0] q_wr, q_rd;
+    reg [4:0] q_count;
+    wire q_full = q_count == QD;
+    wire q_empty = q_count == 0;
+    wire [70:0] head = queue[q_rd];
+    wire [6:0] h_f7 = head[70:64];
+    wire [31:0] h_rs1 = head[63:32];
+    wire [31:0] h_rs2 = head[31:0];
+    wire [2:0] h_op = h_f7[6:4];
+    wire h_buf = h_f7[0];
+    wire h_km = h_f7[1];
 
-    wire read_done, write_done, gemm_done, read_error, write_error;
-    wire dma_we, dma_re, ab_re, c_we;
-    wire [9:0] dma_windex, dma_rindex;
-    wire [15:0] a_index, b_index, c_index;
-    wire [31:0] a_word, b_word;
-    wire [127:0] c_word;
+    // ---------------- units ----------------
+    wire ld_busy, ld_err;
+    wire core_running, core_idle, run_done, done_buf;
+    wire wr_idle, wr_err;
+    reg ld_start, core_start;
+    reg [1:0] ld_mode;
+    reg ld_buf;
+    reg [31:0] ld_base, ld_bias;
+    reg [11:0] ld_rows, ld_len;
+    reg [15:0] ld_stride;
+    reg core_buf;
+    reg [31:0] core_out;
+    reg [4:0] core_vc;
 
-    axi_burst_read read_engine (
-        .clk(clk), .rst_n(rst_n), .start(read_command && dma_valid),
-        .address(rs1_i), .offset(offset[9:0]), .count(count[10:0]),
-        .done(read_done), .error(read_error), .scratch_we(dma_we), .scratch_index(dma_windex),
+    wire [31:0] x_we;
+    wire [47:0] x_waddr;
+    wire [255:0] x_wdata;
+    wire w_sel;
+    wire [63:0] w_we;
+    wire [35:0] w_waddr;
+    wire [511:0] w_wdata;
+    wire bias_we, bias_sel, bias_clear, clear_sel;
+    wire [3:0] bias_idx;
+    wire [31:0] bias_data;
+    wire row_valid, row_ready;
+    wire [31:0] row_addr;
+    wire [127:0] row_data;
+    wire [4:0] row_vc;
+
+    npu_loader loader (
+        .clk(clk), .rst_n(rst_n), .start(ld_start), .mode(ld_mode), .wbuf(ld_buf),
+        .base(ld_base), .rows(ld_rows), .stride(ld_stride), .rowlen(ld_len),
+        .bias_addr(ld_bias), .k4(cfg_k4), .busy(ld_busy), .err_pulse(ld_err),
         .araddr(M_AXI_ARADDR), .arlen(M_AXI_ARLEN), .arvalid(M_AXI_ARVALID),
-        .arready(M_AXI_ARREADY), .rresp(M_AXI_RRESP), .rlast(M_AXI_RLAST),
-        .rvalid(M_AXI_RVALID), .rready(M_AXI_RREADY)
+        .arready(M_AXI_ARREADY), .rdata(M_AXI_RDATA), .rresp(M_AXI_RRESP),
+        .rlast(M_AXI_RLAST), .rvalid(M_AXI_RVALID), .rready(M_AXI_RREADY),
+        .x_we(x_we), .x_addr(x_waddr), .x_data(x_wdata),
+        .w_sel(w_sel), .w_we(w_we), .w_addr(w_waddr), .w_data(w_wdata),
+        .bias_we(bias_we), .bias_sel(bias_sel), .bias_idx(bias_idx), .bias_data(bias_data),
+        .bias_clear(bias_clear), .clear_sel(clear_sel)
     );
 
-    axi_burst_write write_engine (
-        .clk(clk), .rst_n(rst_n), .start(write_command && dma_valid),
-        .address(rs1_i), .offset(offset[9:0]), .count(count[10:0]),
-        .done(write_done), .error(write_error), .scratch_re(dma_re), .scratch_index(dma_rindex),
+    npu_core core (
+        .clk(clk), .rst_n(rst_n), .start(core_start), .sbuf(core_buf),
+        .out_base(core_out), .vcols(core_vc),
+        .K(cfg_k), .k4(cfg_k4), .T(cfg_t), .out_stride(cfg_ostride),
+        .x_off(cfg_xoff), .w_off(cfg_woff), .mult(cfg_mult), .shift(cfg_shift),
+        .zp(cfg_zp), .amin(cfg_amin), .amax(cfg_amax),
+        .running(core_running), .run_done(run_done), .done_buf(done_buf), .idle(core_idle),
+        .x_we(x_we), .x_waddr(x_waddr), .x_wdata(x_wdata),
+        .w_sel(w_sel), .w_we(w_we), .w_waddr(w_waddr), .w_wdata(w_wdata),
+        .bias_we(bias_we), .bias_sel(bias_sel), .bias_idx(bias_idx), .bias_data(bias_data),
+        .bias_clear(bias_clear), .clear_sel(clear_sel),
+        .row_valid(row_valid), .row_addr(row_addr), .row_data(row_data), .row_vc(row_vc),
+        .row_ready(row_ready)
+    );
+
+    npu_writer writer (
+        .clk(clk), .rst_n(rst_n), .row_valid(row_valid), .row_addr(row_addr),
+        .row_data(row_data), .row_vc(row_vc), .row_ready(row_ready),
         .awaddr(M_AXI_AWADDR), .awlen(M_AXI_AWLEN), .awvalid(M_AXI_AWVALID),
-        .awready(M_AXI_AWREADY), .wvalid(M_AXI_WVALID), .wready(M_AXI_WREADY),
-        .wlast(M_AXI_WLAST), .bresp(M_AXI_BRESP), .bvalid(M_AXI_BVALID), .bready(M_AXI_BREADY)
+        .awready(M_AXI_AWREADY), .wdata(M_AXI_WDATA), .wstrb(M_AXI_WSTRB),
+        .wlast(M_AXI_WLAST), .wvalid(M_AXI_WVALID), .wready(M_AXI_WREADY),
+        .bresp(M_AXI_BRESP), .bvalid(M_AXI_BVALID), .bready(M_AXI_BREADY),
+        .idle(wr_idle), .err_pulse(wr_err)
     );
 
-    TPU compute_engine (
-        .clk(clk), .rst_n(rst_n), .start(gemm_command && gemm_valid),
-        .rows(rows[5:0]), .cols(cols[4:0]), .depth(depth), .done(gemm_done),
-        .ab_re(ab_re), .a_index(a_index), .b_index(b_index), .a_word(a_word), .b_word(b_word),
-        .c_we(c_we), .c_index(c_index), .c_word(c_word)
+    reg req;
+    reg [2:0] r_f3;
+    reg [6:0] r_f7;
+    reg [31:0] r_rs1, r_rs2;
+
+    // ---------------- elementwise unit ----------------
+    reg ew_cfg_we, ew_push, ew_pop;
+    wire ew_can_push, ew_has;
+    wire [31:0] ew_result;
+    npu_ew ew (
+        .clk(clk), .rst_n(rst_n), .cfg_we(ew_cfg_we), .cfg_slot(r_rs2[6:4]),
+        .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1), .push(ew_push), .slot(r_f7[2:0]),
+        .a4(r_rs1), .b4(r_rs2), .can_push(ew_can_push), .pop(ew_pop), .result(ew_result),
+        .has_result(ew_has)
     );
 
-    npu_bram scratchpad (
-        .clk(clk), .bank(bank),
-        .dma_we(dma_we), .dma_windex(dma_windex), .dma_wdata(M_AXI_RDATA),
-        .dma_re(dma_re), .dma_rindex(dma_rindex), .dma_rdata(M_AXI_WDATA),
-        .ab_re(ab_re), .a_index(a_index), .b_index(b_index), .a_word(a_word), .b_word(b_word),
-        .c_we(c_we), .c_index(c_index), .c_word(c_word)
-    );
+    // ---------------- dispatcher ----------------
+    reg [1:0] wbusy, wready;
+    reg x_ready;
+    reg ld_is_w, ld_wbuf, ld_prev;
+    wire units_idle = !ld_busy && !ld_start && core_idle && !core_start && wr_idle;
+    reg can_go;
+    always @* begin
+        case (h_op)
+            OP_CFG: can_go = units_idle;
+            OP_LX: can_go = !ld_busy && !ld_start && !core_running && !core_start;
+            OP_LW: can_go = !ld_busy && !ld_start && !wbusy[h_buf];
+            OP_RUN: can_go = !core_running && !core_start && wready[h_buf] && x_ready && !ld_start;
+            default: can_go = 1'b1;
+        endcase
+    end
+    wire dispatch = !q_empty && can_go;
+
+    // ---------------- CPU request ----------------
+    reg [1:0] err;
+    wire r_npu = r_f3 == 3'd4;
+    wire r_queued = r_npu && r_f7[6:4] <= OP_RUN;
+    wire push = req && r_queued && !q_full;
+    wire all_idle = q_empty && units_idle;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state <= IDLE;
-            bank <= 0;
-            NPU_out <= 0;
+            req <= 0;
             NPU_done <= 0;
+            NPU_out <= 0;
+            ew_cfg_we <= 0;
+            ew_push <= 0;
+            ew_pop <= 0;
+            q_wr <= 0;
+            q_rd <= 0;
+            q_count <= 0;
+            err <= 0;
+            ld_start <= 0;
+            core_start <= 0;
+            wbusy <= 0;
+            wready <= 0;
+            x_ready <= 0;
+            ld_prev <= 0;
+            cfg_k <= 12'd1;
+            cfg_t <= 8'd1;
+            cfg_wstride <= 0;
+            cfg_ostride <= 0;
+            cfg_xoff <= 0;
+            cfg_woff <= 0;
+            cfg_mult <= 32'h40000000;
+            cfg_shift <= 0;
+            cfg_zp <= 0;
+            cfg_amin <= -32'sd128;
+            cfg_amax <= 32'sd127;
         end else begin
             NPU_done <= 0;
-            case (state)
-                IDLE: if (NPU_start) begin
-                    if (read_command && dma_valid) begin
-                        bank <= requested_bank;
-                        state <= READ;
-                    end else if (write_command && dma_valid) begin
-                        bank <= requested_bank;
-                        state <= WRITE;
-                    end else if (gemm_command && gemm_valid) begin
-                        state <= GEMM;
-                    end else begin
-                        if (funct3_i[2:0] == 0) NPU_out <= rs1_i + rs2_i + funct7_i;
-                        else if (command) NPU_out <= 32'd1;
-                        state <= DONE;
-                    end
-                end
-                READ: if (read_done) begin
-                    NPU_out <= read_error ? 32'd2 : 32'd0;
-                    state <= DONE;
-                end
-                WRITE: if (write_done) begin
-                    NPU_out <= write_error ? 32'd2 : 32'd0;
-                    state <= DONE;
-                end
-                GEMM: if (gemm_done) begin
-                    NPU_out <= 0;
-                    state <= DONE;
-                end
-                DONE: begin
+            ew_cfg_we <= 0;
+            ew_push <= 0;
+            ew_pop <= 0;
+            ld_start <= 0;
+            core_start <= 0;
+            err <= err | {wr_err, ld_err};
+
+            // CPU side
+            if (NPU_start) begin
+                req <= 1;
+                r_f3 <= funct3_i[2:0];
+                r_f7 <= funct7_i[6:0];
+                r_rs1 <= rs1_i;
+                r_rs2 <= rs2_i;
+            end else if (req) begin
+                if (!r_npu) begin
+                    NPU_out <= r_f3 == 3'd0 ? r_rs1 + r_rs2 + {25'd0, r_f7} : 32'd0;
                     NPU_done <= 1;
-                    state <= IDLE;
+                    req <= 0;
+                end else if (r_queued) begin
+                    if (!q_full) begin
+                        queue[q_wr] <= {r_f7, r_rs1, r_rs2};
+                        q_wr <= q_wr + 4'd1;
+                        NPU_out <= 0;
+                        NPU_done <= 1;
+                        req <= 0;
+                    end
+                end else if (r_f7[6:4] == OP_EWCFG) begin
+                    ew_cfg_we <= 1;
+                    NPU_out <= 0;
+                    NPU_done <= 1;
+                    req <= 0;
+                end else if (r_f7[6:4] == OP_EW && !r_f7[3]) begin
+                    if (ew_can_push && !ew_push) begin
+                        ew_push <= 1;
+                        NPU_out <= 0;
+                        NPU_done <= 1;
+                        req <= 0;
+                    end
+                end else if (r_f7[6:4] == OP_EW) begin
+                    if (ew_has && !ew_pop) begin
+                        ew_pop <= 1;
+                        NPU_out <= ew_result;
+                        NPU_done <= 1;
+                        req <= 0;
+                    end
+                end else if (r_f7[6:4] == OP_WAIT) begin
+                    if (all_idle) begin
+                        NPU_out <= {30'd0, err};
+                        err <= 0;
+                        NPU_done <= 1;
+                        req <= 0;
+                    end
+                end else begin
+                    NPU_out <= {q_count, 8'd0, ld_busy, core_running, !core_idle, !wr_idle,
+                                wbusy, wready, x_ready, 3'd0, err};
+                    NPU_done <= 1;
+                    req <= 0;
                 end
-                default: state <= IDLE;
-            endcase
+            end
+            q_count <= q_count + {4'd0, push} - {4'd0, dispatch};
+
+            // dispatch the head command
+            if (dispatch) begin
+                q_rd <= q_rd + 4'd1;
+                case (h_op)
+                    OP_CFG: case (h_rs2[3:0])
+                        4'd0: cfg_k <= h_rs1[11:0];
+                        4'd1: cfg_t <= h_rs1[7:0];
+                        4'd2: cfg_wstride <= h_rs1[15:0];
+                        4'd3: cfg_ostride <= h_rs1[15:0];
+                        4'd4: cfg_xoff <= h_rs1[9:0];
+                        4'd5: cfg_woff <= h_rs1[9:0];
+                        4'd6: cfg_mult <= h_rs1;
+                        4'd7: cfg_shift <= h_rs1[7:0];
+                        4'd8: cfg_zp <= h_rs1;
+                        4'd9: cfg_amin <= h_rs1;
+                        4'd10: cfg_amax <= h_rs1;
+                        default: ;
+                    endcase
+                    OP_LX: begin
+                        ld_start <= 1;
+                        ld_mode <= 2'd0;
+                        ld_base <= h_rs1;
+                        ld_rows <= {4'd0, h_rs2[23:16]};
+                        ld_stride <= h_rs2[15:0];
+                        ld_len <= cfg_k;
+                        ld_bias <= 0;
+                        ld_is_w <= 0;
+                        x_ready <= 0;
+                    end
+                    OP_LW: begin
+                        ld_start <= 1;
+                        ld_mode <= h_km ? 2'd2 : 2'd1;
+                        ld_buf <= h_buf;
+                        ld_base <= h_rs1;
+                        ld_rows <= h_km ? cfg_k : 12'd16;
+                        ld_stride <= cfg_wstride;
+                        ld_len <= h_km ? 12'd16 : cfg_k;
+                        ld_bias <= h_rs2;
+                        ld_is_w <= 1;
+                        ld_wbuf <= h_buf;
+                        wbusy[h_buf] <= 1;
+                        wready[h_buf] <= 0;
+                    end
+                    OP_RUN: begin
+                        core_start <= 1;
+                        core_buf <= h_buf;
+                        core_out <= h_rs1;
+                        core_vc <= h_rs2[4:0];
+                    end
+                    default: ;
+                endcase
+            end
+
+            // unit completion
+            ld_prev <= ld_busy;
+            if (ld_prev && !ld_busy) begin
+                if (ld_is_w) wready[ld_wbuf] <= 1;
+                else x_ready <= 1;
+            end
+            if (run_done) begin
+                wbusy[done_buf] <= 0;
+                wready[done_buf] <= 0;
+            end
         end
     end
 endmodule
