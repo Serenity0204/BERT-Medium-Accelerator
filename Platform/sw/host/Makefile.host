@@ -1,0 +1,45 @@
+# x86 functional test build: TFLM + project kernels + NPU instruction model
+# (host/npu_emu.cc). Uses the patched TFLM tree from the firmware build
+# (make -C Platform sw_build first). Run: make -f host/Makefile.host run
+# from Platform/sw.
+BUILD   := ../build/host
+SRC     := ../build/sw/src
+GEN     := ../build/sw/generated
+MODEL   ?= models/bert_all_fusions.tflite
+CXX     := g++
+CC      := gcc
+FLAGS   := -O2 -g -no-pie -fno-pie -DTFLM_MODEL_ENABLED=1 -DMODEL_NAME=\"$(notdir $(MODEL))\" \
+           -DTENSOR_ARENA_SIZE=8000000 -DNPU_HOST_EMU=1 $(HOST_DEFINES)
+INC     := -I. -Iapp -Iproject -I$(GEN) -I$(SRC) -I$(SRC)/third_party/flatbuffers/include \
+           -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
+TFLM_CC := $(shell find $(SRC) -name "*.cc" | grep -vE "_test.cc|_test_common.cc|spectrogram.cc|mfcc|_benchmark.cc|arc_mli|ethosu|/tools/|/examples/|debug_log.cc")
+APP_CC  := app/model_io.cc app/tflm_runner.cc app/perf.cc app/menu.cc models/bert_stream_fe_profile.cc \
+           $(wildcard project/*.cc) host/main_host.cc host/npu_emu.cc
+OBJS    := $(patsubst $(SRC)/%.cc,$(BUILD)/tflm/%.o,$(TFLM_CC)) $(patsubst %.cc,$(BUILD)/app/%.o,$(APP_CC)) \
+           $(BUILD)/model_blob.o $(BUILD)/debug_log.o
+
+all: $(BUILD)/bert_host
+run: $(BUILD)/bert_host
+	$(BUILD)/bert_host
+
+$(BUILD)/bert_host: $(OBJS)
+	$(CXX) -no-pie -o $@ $^ -lm
+
+$(BUILD)/tflm/%.o: $(SRC)/%.cc
+	@mkdir -p $(dir $@)
+	@$(CXX) $(FLAGS) -std=c++17 -fno-rtti -fno-exceptions -fpermissive -w $(INC) -c $< -o $@
+
+$(BUILD)/app/%.o: %.cc $(wildcard project/*.h) $(wildcard project/*.inc)
+	@mkdir -p $(dir $@)
+	$(CXX) $(FLAGS) -std=c++17 -fno-rtti -fno-exceptions -fpermissive -Wno-narrowing $(INC) -c $< -o $@
+
+$(BUILD)/model_blob.o: host/model_blob.S $(MODEL)
+	@mkdir -p $(dir $@)
+	$(CC) -c -DMODEL_PATH='"$(abspath $(MODEL))"' $< -o $@
+
+$(BUILD)/debug_log.o:
+	@mkdir -p $(dir $@)
+	printf '#include <stdio.h>\nextern "C" void DebugLog(const char* s){fputs(s,stdout);}\n' > $(BUILD)/debug_log.cc
+	$(CXX) -c $(BUILD)/debug_log.cc -o $@
+
+.PHONY: all run

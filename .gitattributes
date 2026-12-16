@@ -1,2 +1,3 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+Platform/sw/models/bert_npu.h filter=lfs diff=lfs merge=lfs -text

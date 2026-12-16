@@ -10,7 +10,15 @@
 //   2 LOAD_W rs1 = address, rs2 = bias address or 0                     (queued)
 //   3 RUN    rs1 = output address, rs2[4:0] = valid output columns       (queued)
 //   4 WAIT   returns error flags once the queue is empty and all units idle
-//   5 STATUS returns {queue count, busy flags} at once
+//   5 STATUS returns {queue count, busy flags} at once; with funct7[3], the
+//            number of set k-mask bits
+//
+// CFG register 15 controls k-skipping: bit 0 records the k-mask from the
+// following RUNs (column 16i + c of RUN i is set when any value differs from the
+// output zero point), bit 1 clears the mask, bit 2 makes X and row-major W loads
+// keep only the bytes whose bit is set (rows of bits[27:16] bytes are read) and
+// k-major W loads fetch only the rows whose bit is set (of bits[27:16] rows). A
+// write also restarts the RUN count of the recording.
 //   6 EW_CFG rs1 = value, rs2 = {slot[6:4], field[3:0]}
 //   7 EW     funct7[3] = 0: push four INT8 pairs rs1, rs2 into slot funct7[2:0]
 //            funct7[3] = 1: pop the oldest four INT8 results
@@ -106,6 +114,19 @@ module NPU (
     reg signed [31:0] cfg_mult;
     reg signed [7:0] cfg_shift;
     reg signed [31:0] cfg_zp, cfg_amin, cfg_amax;
+    reg [31:0] cfg_row_o;          // row unit: output base
+    reg [15:0] cfg_row_as, cfg_row_bs, cfg_row_os;
+    reg [7:0] cfg_row_rows, cfg_row_words;
+    reg [2:0] cfg_row_slot;
+    reg sk_rec, sk_apply;
+    reg [11:0] cfg_kfull;
+    reg sk_clear, sk_reset;
+    wire [6:0] km_addr, km_addr_b;
+    wire [15:0] km_data, km_data_b;
+    wire [11:0] km_count;
+    wire rec_we;
+    wire [6:0] rec_blk;
+    wire [3:0] rec_col;
     wire [13:0] k_plus = {2'd0, cfg_k} + 14'd3;
     wire [9:0] cfg_k4 = k_plus[11:2];
 
@@ -123,6 +144,7 @@ module NPU (
     wire [2:0] h_op = h_f7[6:4];
     wire h_buf = h_f7[0];
     wire h_km = h_f7[1];
+    wire h_row = h_op == OP_LX && h_f7[3];   // row-unit job; h_f7[1:0] = 0 EW, 1 LN, 2 softmax
 
     // ---------------- units ----------------
     wire ld_busy, ld_err;
@@ -138,9 +160,9 @@ module NPU (
     reg [31:0] core_out;
     reg [4:0] core_vc;
 
-    wire [31:0] x_we;
-    wire [47:0] x_waddr;
-    wire [255:0] x_wdata;
+    wire [63:0] x_we;
+    wire [43:0] x_waddr;
+    wire [511:0] x_wdata;
     wire w_sel;
     wire [63:0] w_we;
     wire [35:0] w_waddr;
@@ -153,17 +175,51 @@ module NPU (
     wire [127:0] row_data;
     wire [4:0] row_vc;
 
+    // ---------------- row unit ----------------
+    wire row_busy, row_err, rowu_ld_start, rb_we;
+    wire [31:0] rowu_ld_base, rb_data;
+    wire [11:0] rowu_ld_len;
+    wire [6:0] rb_addr;
+    reg row_start;
+    reg [1:0] row_job;
+    reg [31:0] row_a, row_b;
+    wire rowu_push, rowu_pop;
+    wire [2:0] rowu_slot;
+    wire [31:0] rowu_a, rowu_b;
+    wire rowu_valid;
+    wire [31:0] rowu_addr;
+    wire [127:0] rowu_data;
+    wire [4:0] rowu_vc;
+    wire row_mode = row_busy;
+
+    wire core_row_valid, core_row_ready;
+    wire [31:0] core_row_addr;
+    wire [127:0] core_row_data;
+    wire [4:0] core_row_vc;
+    assign row_valid = row_mode ? rowu_valid : core_row_valid;
+    assign row_addr = row_mode ? rowu_addr : core_row_addr;
+    assign row_data = row_mode ? rowu_data : core_row_data;
+    assign row_vc = row_mode ? rowu_vc : core_row_vc;
+    assign core_row_ready = row_ready && !row_mode;
+
     npu_loader loader (
-        .clk(clk), .rst_n(rst_n), .start(ld_start), .mode(ld_mode), .wbuf(ld_buf),
-        .base(ld_base), .rows(ld_rows), .stride(ld_stride), .rowlen(ld_len),
-        .bias_addr(ld_bias), .k4(cfg_k4), .busy(ld_busy), .err_pulse(ld_err),
+        .clk(clk), .rst_n(rst_n), .start(ld_start || rowu_ld_start),
+        .mode(row_mode ? 2'd3 : ld_mode), .wbuf(ld_buf),
+        .base(row_mode ? rowu_ld_base : ld_base), .rows(row_mode ? 12'd1 : ld_rows),
+        .stride(row_mode ? 16'd0 : ld_stride),
+        .rowlen(row_mode ? rowu_ld_len : ld_len),
+        .bias_addr(row_mode ? 32'd0 : ld_bias), .k4(cfg_k4),
+        .skip(sk_apply && !row_mode), .mask_addr(km_addr), .mask_data(km_data),
+        .mask_addr_b(km_addr_b), .mask_data_b(km_data_b),
+        .busy(ld_busy), .err_pulse(ld_err),
         .araddr(M_AXI_ARADDR), .arlen(M_AXI_ARLEN), .arvalid(M_AXI_ARVALID),
         .arready(M_AXI_ARREADY), .rdata(M_AXI_RDATA), .rresp(M_AXI_RRESP),
         .rlast(M_AXI_RLAST), .rvalid(M_AXI_RVALID), .rready(M_AXI_RREADY),
         .x_we(x_we), .x_addr(x_waddr), .x_data(x_wdata),
         .w_sel(w_sel), .w_we(w_we), .w_addr(w_waddr), .w_data(w_wdata),
         .bias_we(bias_we), .bias_sel(bias_sel), .bias_idx(bias_idx), .bias_data(bias_data),
-        .bias_clear(bias_clear), .clear_sel(clear_sel)
+        .bias_clear(bias_clear), .clear_sel(clear_sel),
+        .rb_we(rb_we), .rb_addr(rb_addr), .rb_data(rb_data)
     );
 
     npu_core core (
@@ -177,8 +233,15 @@ module NPU (
         .w_sel(w_sel), .w_we(w_we), .w_waddr(w_waddr), .w_wdata(w_wdata),
         .bias_we(bias_we), .bias_sel(bias_sel), .bias_idx(bias_idx), .bias_data(bias_data),
         .bias_clear(bias_clear), .clear_sel(clear_sel),
-        .row_valid(row_valid), .row_addr(row_addr), .row_data(row_data), .row_vc(row_vc),
-        .row_ready(row_ready)
+        .row_valid(core_row_valid), .row_addr(core_row_addr), .row_data(core_row_data),
+        .row_vc(core_row_vc), .row_ready(core_row_ready),
+        .rec_en(sk_rec), .rec_reset(sk_reset), .rec_we(rec_we), .rec_blk(rec_blk), .rec_col(rec_col)
+    );
+
+    npu_kmask kmask (
+        .clk(clk), .rst_n(rst_n), .clear(sk_clear), .set_we(rec_we), .set_blk(rec_blk),
+        .set_col(rec_col), .addr_a(km_addr), .data_a(km_data), .addr_b(km_addr_b), .data_b(km_data_b),
+        .count(km_count)
     );
 
     npu_writer writer (
@@ -200,32 +263,52 @@ module NPU (
     reg ew_cfg_we, ew_push, ew_pop;
     wire ew_can_push, ew_has;
     wire [31:0] ew_result;
+    reg tab_we;
     npu_ew ew (
         .clk(clk), .rst_n(rst_n), .cfg_we(ew_cfg_we), .cfg_slot(r_rs2[6:4]),
-        .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1), .push(ew_push), .slot(r_f7[2:0]),
-        .a4(r_rs1), .b4(r_rs2), .can_push(ew_can_push), .pop(ew_pop), .result(ew_result),
+        .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1),
+        .push(row_mode ? rowu_push : ew_push), .slot(row_mode ? rowu_slot : r_f7[2:0]),
+        .a4(row_mode ? rowu_a : r_rs1), .b4(row_mode ? rowu_b : r_rs2),
+        .can_push(ew_can_push), .pop(row_mode ? rowu_pop : ew_pop), .result(ew_result),
         .has_result(ew_has)
+    );
+
+    npu_row rowu (
+        .clk(clk), .rst_n(rst_n), .start(row_start), .job(row_job),
+        .a_base(row_a), .a_stride(cfg_row_as), .b_base(row_b), .b_stride(cfg_row_bs),
+        .o_base(cfg_row_o), .o_stride(cfg_row_os), .rows(cfg_row_rows), .words(cfg_row_words),
+        .slot_cfg(cfg_row_slot), .busy(row_busy), .err_pulse(row_err),
+        .tab_we(tab_we), .tab_sel(r_rs2[19:16]), .tab_idx(r_rs2[9:0]), .tab_val(r_rs1),
+        .ld_start(rowu_ld_start), .ld_base(rowu_ld_base), .ld_len(rowu_ld_len), .ld_busy(ld_busy),
+        .rb_we(rb_we), .rb_addr(rb_addr), .rb_data(rb_data),
+        .ew_push(rowu_push), .ew_slot(rowu_slot), .ew_a(rowu_a), .ew_b(rowu_b),
+        .ew_can_push(ew_can_push), .ew_pop(rowu_pop), .ew_result(ew_result), .ew_has(ew_has),
+        .row_valid(rowu_valid), .row_addr(rowu_addr), .row_data(rowu_data), .row_vc(rowu_vc),
+        .row_ready(row_ready)
     );
 
     // ---------------- dispatcher ----------------
     reg [1:0] wbusy, wready;
     reg x_ready;
     reg ld_is_w, ld_wbuf, ld_prev;
-    wire units_idle = !ld_busy && !ld_start && core_idle && !core_start && wr_idle;
+    wire row_idle = !row_busy && !row_start;
+    wire units_idle = !ld_busy && !ld_start && core_idle && !core_start && wr_idle && row_idle;
     reg can_go;
     always @* begin
         case (h_op)
             OP_CFG: can_go = units_idle;
-            OP_LX: can_go = !ld_busy && !ld_start && !core_running && !core_start;
-            OP_LW: can_go = !ld_busy && !ld_start && !wbusy[h_buf];
-            OP_RUN: can_go = !core_running && !core_start && wready[h_buf] && x_ready && !ld_start;
+            OP_LX: can_go = h_row ? units_idle
+                              : !ld_busy && !ld_start && !core_running && !core_start && row_idle;
+            OP_LW: can_go = !ld_busy && !ld_start && !wbusy[h_buf] && row_idle;
+            OP_RUN: can_go = !core_running && !core_start && wready[h_buf] && x_ready && !ld_start &&
+                             row_idle;
             default: can_go = 1'b1;
         endcase
     end
     wire dispatch = !q_empty && can_go;
 
     // ---------------- CPU request ----------------
-    reg [1:0] err;
+    reg [2:0] err;
     wire r_npu = r_f3 == 3'd4;
     wire r_queued = r_npu && r_f7[6:4] <= OP_RUN;
     wire push = req && r_queued && !q_full;
@@ -260,14 +343,27 @@ module NPU (
             cfg_zp <= 0;
             cfg_amin <= -32'sd128;
             cfg_amax <= 32'sd127;
+            row_start <= 0;
+            tab_we <= 0;
+            cfg_row_rows <= 8'd1;
+            cfg_row_words <= 8'd1;
+            sk_rec <= 0;
+            sk_apply <= 0;
+            sk_clear <= 0;
+            sk_reset <= 0;
+            cfg_kfull <= 12'd0;
         end else begin
+            sk_clear <= 0;
+            sk_reset <= 0;
             NPU_done <= 0;
             ew_cfg_we <= 0;
             ew_push <= 0;
             ew_pop <= 0;
             ld_start <= 0;
             core_start <= 0;
-            err <= err | {wr_err, ld_err};
+            err <= err | {row_err, wr_err, ld_err};
+            row_start <= 0;
+            tab_we <= 0;
 
             // CPU side
             if (NPU_start) begin
@@ -290,7 +386,8 @@ module NPU (
                         req <= 0;
                     end
                 end else if (r_f7[6:4] == OP_EWCFG) begin
-                    ew_cfg_we <= 1;
+                    if (r_rs2[31]) tab_we <= 1;
+                    else ew_cfg_we <= 1;
                     NPU_out <= 0;
                     NPU_done <= 1;
                     req <= 0;
@@ -310,14 +407,18 @@ module NPU (
                     end
                 end else if (r_f7[6:4] == OP_WAIT) begin
                     if (all_idle) begin
-                        NPU_out <= {30'd0, err};
+                        NPU_out <= {29'd0, err};
                         err <= 0;
                         NPU_done <= 1;
                         req <= 0;
                     end
+                end else if (r_f7[6:4] == OP_STATUS && r_f7[3]) begin
+                    NPU_out <= {20'd0, km_count};
+                    NPU_done <= 1;
+                    req <= 0;
                 end else begin
                     NPU_out <= {q_count, 8'd0, ld_busy, core_running, !core_idle, !wr_idle,
-                                wbusy, wready, x_ready, 3'd0, err};
+                                wbusy, wready, x_ready, 2'd0, err};
                     NPU_done <= 1;
                     req <= 0;
                 end
@@ -340,15 +441,31 @@ module NPU (
                         4'd8: cfg_zp <= h_rs1;
                         4'd9: cfg_amin <= h_rs1;
                         4'd10: cfg_amax <= h_rs1;
+                        4'd11: cfg_row_o <= h_rs1;
+                        4'd12: {cfg_row_bs, cfg_row_as} <= h_rs1;
+                        4'd13: cfg_row_os <= h_rs1[15:0];
+                        4'd14: {cfg_row_slot, cfg_row_words, cfg_row_rows} <= h_rs1[18:0];
+                        4'd15: begin
+                            sk_rec <= h_rs1[0];
+                            sk_clear <= h_rs1[1];
+                            sk_apply <= h_rs1[2];
+                            cfg_kfull <= h_rs1[27:16];
+                            sk_reset <= 1;
+                        end
                         default: ;
                     endcase
-                    OP_LX: begin
+                    OP_LX: if (h_row) begin
+                        row_start <= 1;
+                        row_job <= h_f7[1:0];
+                        row_a <= h_rs1;
+                        row_b <= h_rs2;
+                    end else begin
                         ld_start <= 1;
                         ld_mode <= 2'd0;
                         ld_base <= h_rs1;
                         ld_rows <= {4'd0, h_rs2[23:16]};
                         ld_stride <= h_rs2[15:0];
-                        ld_len <= cfg_k;
+                        ld_len <= sk_apply ? cfg_kfull : cfg_k;
                         ld_bias <= 0;
                         ld_is_w <= 0;
                         x_ready <= 0;
@@ -358,9 +475,9 @@ module NPU (
                         ld_mode <= h_km ? 2'd2 : 2'd1;
                         ld_buf <= h_buf;
                         ld_base <= h_rs1;
-                        ld_rows <= h_km ? cfg_k : 12'd16;
+                        ld_rows <= h_km ? (sk_apply ? cfg_kfull : cfg_k) : 12'd16;
                         ld_stride <= cfg_wstride;
-                        ld_len <= h_km ? 12'd16 : cfg_k;
+                        ld_len <= h_km ? 12'd16 : (sk_apply ? cfg_kfull : cfg_k);
                         ld_bias <= h_rs2;
                         ld_is_w <= 1;
                         ld_wbuf <= h_buf;

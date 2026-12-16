@@ -2,7 +2,7 @@
 // NPU testbench: AXI memory model with random stalls, commands read from a file.
 // cmds.hex holds {funct7, rs1, rs2} triples; funct7 = 0x40 is WAIT.
 module tb_npu;
-    parameter MEMW = 262144;            // 1 MiB of words
+    parameter MEMW = 1048576;           // 4 MiB of words
     parameter [31:0] BASE = 32'h60000000;
     reg clk = 0, rst_n = 0;
     always #5 clk = ~clk;
@@ -121,7 +121,7 @@ module tb_npu;
 
     // ---------------- command driver ----------------
     reg [31:0] cmds [0:65535];
-    integer pc, cycles, t0, ncmd, ewf;
+    integer pc, cycles, t0, ncmd, ewf, ewf2, di;
     task issue(input [31:0] f, input [31:0] a, input [31:0] b);
         begin
             @(negedge clk);
@@ -155,7 +155,10 @@ module tb_npu;
         end
         cycles = ($time - t0) / 10;
         $display("DONE cycles=%0d", cycles);
-        $writememh("mem_out.hex", mem);
+        // Explicit dump: xsim's $writememh mis-writes an array this large.
+        ewf2 = $fopen("mem_out.hex", "w");
+        for (di = 0; di < MEMW; di = di + 1) $fdisplay(ewf2, "%08x", mem[di]);
+        $fclose(ewf2);
         $fclose(ewf);
         $finish;
     end

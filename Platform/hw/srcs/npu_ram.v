@@ -15,6 +15,9 @@ module npu_ram #(
 );
     (* ram_style = "block" *) reg [8*NB-1:0] mem [0:DEPTH-1];
     integer i;
+    // Zero contents at configuration. Unwritten X rows share a DSP with written
+    // ones; the result is exact for any value, but the simulator needs one.
+    initial for (i = 0; i < DEPTH; i = i + 1) mem[i] = {8*NB{1'b0}};
     always @(posedge clk) begin
         for (i = 0; i < NB; i = i + 1)
             if (we[i]) mem[waddr][8*i +: 8] <= wdata[8*i +: 8];

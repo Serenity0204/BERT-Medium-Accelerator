@@ -2,7 +2,7 @@
 MODEL_DIR := models
 # original model graph with no fusion applied
 # MODEL_FILE := bert_medium_int8.tflite
-MODEL_FILE := bert_all_fusions.tflite
+MODEL_FILE := bert_npu.tflite
 MODEL_PROFILE := bert_stream_fe
 # Common bring-up knobs.
 TENSOR_ARENA_SIZE := 8000000

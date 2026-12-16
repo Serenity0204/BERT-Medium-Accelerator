@@ -160,8 +160,36 @@ namespace
         t0 = perf_get_mcycle();
         npu_cache_clean();
         const uint32_t clean = perf_get_mcycle() - t0;
+        alignas(32) static int8_t big[65536];
+        t0 = perf_get_mcycle();
+        npu_cache_invalidate(big, sizeof(big));
+        const uint32_t inval = perf_get_mcycle() - t0;
+        printf("bench: invalidate 64KB %u cyc\n", (unsigned)inval);
         printf("bench: status op %u cyc, ew %u cyc/word (push+pop), memcpy %u cyc/word, fence.i %u cyc\n",
                (unsigned)(status / 256), (unsigned)(ew / 512), (unsigned)(copy / 512), (unsigned)clean);
+    }
+
+    int copy_case(int piece)
+    {
+        // Transpose-like gather: 125 rows of 64 bytes, 512 apart, into a dense block.
+        static int8_t* src = nullptr;
+        static int8_t* dst = nullptr;
+        alignas(32) static int8_t src_buf[125 * 512 + 64];
+        alignas(32) static int8_t dst_buf[125 * 64 + 64];
+        src = src_buf + 3;   // unaligned source on purpose
+        dst = dst_buf;
+        for (int i = 0; i < 125 * 512; ++i) src[i] = rnd8();
+        memset(dst_buf, 0x5A, sizeof(dst_buf));
+        const uint32_t t0 = perf_get_mcycle();
+        const bool ok = npu_copy_rows(src + 64, 512, dst, 64, 125, 64, piece);
+        const uint32_t cycles = perf_get_mcycle() - t0;
+        int bad = 0;
+        for (int r = 0; r < 125; ++r)
+            for (int k = 0; k < 64; ++k) bad += dst[r * 64 + k] != src[64 + r * 512 + k];
+        for (int i = 125 * 64; i < static_cast<int>(sizeof(dst_buf)); ++i) bad += dst_buf[i] != 0x5A;
+        printf("[%s] copy piece=%d 125x64: ok=%d mismatches=%d cycles=%u\n", bad || !ok ? "FAIL" : "PASS",
+               piece, ok, bad, (unsigned)cycles);
+        return bad + !ok;
     }
 } // namespace
 
@@ -181,6 +209,9 @@ void npu_selftest()
     fails += gemm_case("kmajor", 29, 70, 44, true, false);
     fails += gemm_case("tiny", 1, 1, 1, false, true);
     fails += ew_case();
+    fails += copy_case(16);
+    fails += copy_case(32);
+    fails += copy_case(64);
     bench();
     printf("NPU selftest %s\n", fails ? "FAIL" : "PASS");
 }

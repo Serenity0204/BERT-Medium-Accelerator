@@ -20,6 +20,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "npu_gemm.h"
 
 namespace tflite {
 namespace {
@@ -74,6 +75,48 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 
 // INT8 transpose that keeps the last dimension in place: copy whole rows of
 // the last dimension, a word at a time when they are aligned.
+// Transpose that keeps the last dimension, as strided row copies on the NPU.
+// Output dimension dims-2 is the row walk; each index of the dimensions
+// before it is one copy of out_dim[dims-2] rows.
+bool TransposeKeepLastInt8Npu(const TransposeParams& params,
+                              const RuntimeShape& in_shape, const int8_t* in,
+                              int8_t* out) {
+  const int dims = params.perm_count;
+  if (dims < 2 || dims > 6 || params.perm[dims - 1] != dims - 1) return false;
+  const int row = in_shape.Dims(dims - 1);
+  int in_stride[6];
+  in_stride[dims - 1] = 1;
+  for (int i = dims - 2; i >= 0; --i)
+    in_stride[i] = in_stride[i + 1] * in_shape.Dims(i + 1);
+  int out_dim[6], step[6], idx[6] = {0, 0, 0, 0, 0, 0};
+  for (int i = 0; i < dims - 1; ++i) {
+    out_dim[i] = in_shape.Dims(params.perm[i]);
+    step[i] = in_stride[params.perm[i]];
+  }
+  const int rows = out_dim[dims - 2];
+  const int src_stride = step[dims - 2];
+  int copies = 1;
+  for (int i = 0; i < dims - 2; ++i) copies *= out_dim[i];
+  // Worth it only for large tensors; the NPU needs strides of 16 bits.
+  if (rows * row * copies < 4096 || src_stride < row || src_stride > 0xFFFF ||
+      !npu_gemm_enabled())
+    return false;
+  npu_cache_clean();
+  for (int c = 0; c < copies; ++c) {
+    int offset = 0;
+    for (int i = 0; i < dims - 2; ++i) offset += idx[i] * step[i];
+    npu_copy_rows_issue(in + offset, src_stride, out + c * rows * row, row, rows, row,
+                        kNpuCopyPiece);
+    for (int i = dims - 3; i >= 0; --i) {
+      if (++idx[i] < out_dim[i]) break;
+      idx[i] = 0;
+    }
+  }
+  const bool ok = npu_wait();
+  npu_cache_invalidate(out, static_cast<size_t>(copies) * rows * row);
+  return ok;
+}
+
 bool TransposeKeepLastInt8(const TransposeParams& params,
                            const RuntimeShape& in_shape, const int8_t* in,
                            int8_t* out) {
@@ -142,6 +185,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
+      if (TransposeKeepLastInt8Npu(params, tflite::micro::GetTensorShape(input),
+                                   tflite::micro::GetTensorData<int8_t>(input),
+                                   tflite::micro::GetTensorData<int8_t>(output))) {
+        break;
+      }
       if (TransposeKeepLastInt8(params, tflite::micro::GetTensorShape(input),
                                 tflite::micro::GetTensorData<int8_t>(input),
                                 tflite::micro::GetTensorData<int8_t>(output))) {

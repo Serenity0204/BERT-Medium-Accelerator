@@ -1,13 +1,14 @@
 #include "npu_gemm.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "cbo.h"
 
 namespace
 {
     constexpr uintptr_t kCacheLine = 32;
-    constexpr int kXWordsPerBank = 4096;   // X buffer: groups * ceil(K / 4) <= 4096
+    constexpr int kXWordsPerBank = 2048;   // X buffer: groups of 16 tokens * ceil(K / 4) <= 2048
     constexpr int kMaxChunk = 128;         // tokens per X load
 
     enum CfgReg : uint32_t
@@ -23,6 +24,7 @@ namespace
         kCfgOutOffset,
         kCfgActMin,
         kCfgActMax,
+        kCfgKSkip = 15,
     };
 
     inline uint32_t addr(const void* p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
@@ -50,7 +52,7 @@ namespace
     int chunk_tokens(int K)
     {
         const int k4 = (K + 3) / 4;
-        const int cap = kXWordsPerBank / k4 * 8;
+        const int cap = kXWordsPerBank / k4 * 16;
         return cap < kMaxChunk ? cap : kMaxChunk;
     }
 } // namespace
@@ -67,6 +69,9 @@ bool npu_gemm_enabled()
 bool npu_gemm_supported(const NpuGemm& g)
 {
     if (!npu_gemm_enabled()) return false;
+#ifdef NPU_HOST_EMU
+    if (getenv("NPU_EMU_NO_GEMM")) return false;
+#endif
     if (!g.x || !g.w || !g.out || g.T < 1 || g.K < 1 || g.K > 2048 || g.N < 1) return false;
     if (g.x_stride < g.K || g.x_stride > 0xFFFF || g.out_stride < g.N || g.out_stride > 0xFFFF) return false;
     if (g.w_stride < 1 || g.w_stride > 0xFFFF) return false;
@@ -131,6 +136,13 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
     }
 }
 
+uint32_t npu_wait_flags() { return npu_op<0x40>(0, 0); }
+
+void npu_kskip_record(bool clear) { cfg(kCfgKSkip, clear ? 3u : 1u); }
+void npu_kskip_apply(int kfull) { cfg(kCfgKSkip, 4u | (static_cast<uint32_t>(kfull) << 16)); }
+void npu_kskip_off() { cfg(kCfgKSkip, 0u); }
+int npu_kskip_count() { return static_cast<int>(npu_op<0x58>(0, 0) & 0xFFF); }
+
 bool npu_wait()
 {
     const uint32_t status = npu_op<0x40>(0, 0);
@@ -146,6 +158,135 @@ bool npu_gemm(const NpuGemm& g)
     const bool ok = npu_wait();
     npu_cache_invalidate(g.out, static_cast<size_t>(g.T - 1) * g.out_stride + g.N);
     return ok;
+}
+
+namespace
+{
+    // 64x64 identity, rows 64 bytes apart. A CPU-written copy was not always
+    // visible to the NPU after the write-back, so it is constant data instead.
+    alignas(32) const int8_t identity[64 * 64] = {
+#include "npu_identity.inc"
+    };
+}
+
+bool npu_copy_rows_issue(const int8_t* src, int src_stride, int8_t* dst, int dst_stride,
+                         int rows, int len, int piece)
+{
+    if (!npu_gemm_enabled() || rows < 1 || len < 1) return false;
+#ifdef NPU_HOST_EMU
+    if (getenv("NPU_EMU_NO_COPY")) return false;
+#endif
+    if (piece != 16 && piece != 32 && piece != 64) piece = 32;
+    if (src_stride < len || src_stride > 0xFFFF || dst_stride < len || dst_stride > 0xFFFF) return false;
+    NpuGemm g{};
+    g.x_stride = src_stride;
+    g.w = identity;
+    g.w_stride = 64;
+    g.out_stride = dst_stride;
+    g.T = rows;
+    g.multiplier = 1 << 30;   // MultiplyByQuantizedMultiplier(x, 2^30, 1) == x
+    g.shift = 1;
+    g.act_min = -128;
+    g.act_max = 127;
+    for (int p = 0; p < len; p += piece)
+    {
+        g.x = src + p;
+        g.out = dst + p;
+        g.K = g.N = len - p < piece ? len - p : piece;
+        npu_gemm_issue(g);
+    }
+    return true;
+}
+
+bool npu_copy_rows(const int8_t* src, int src_stride, int8_t* dst, int dst_stride,
+                   int rows, int len, int piece)
+{
+    if (!npu_gemm_enabled() || src_stride < len || dst_stride < len) return false;
+    npu_cache_clean();
+    if (!npu_copy_rows_issue(src, src_stride, dst, dst_stride, rows, len, piece)) return false;
+    const bool ok = npu_wait();
+    npu_cache_invalidate(dst, static_cast<size_t>(rows - 1) * dst_stride + len);
+    return ok;
+}
+
+namespace
+{
+    constexpr uint32_t kCfgRowOut = 11, kCfgRowStrides = 12, kCfgRowOutStride = 13, kCfgRowShape = 14;
+    bool row_ok(const void* p, int stride) { return ((addr(p) | static_cast<uint32_t>(stride)) & 3) == 0 && stride <= 0xFFFF; }
+    void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words, int slot)
+    {
+        cfg(kCfgRowOut, addr(out));
+        cfg(kCfgRowStrides, (static_cast<uint32_t>(b_stride) << 16) | static_cast<uint32_t>(a_stride));
+        cfg(kCfgRowOutStride, static_cast<uint32_t>(out_stride));
+        cfg(kCfgRowShape, (static_cast<uint32_t>(slot) << 16) | (static_cast<uint32_t>(words) << 8) |
+                              static_cast<uint32_t>(rows));
+    }
+}
+
+bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                      int out_stride, int rows, int words, int slot)
+{
+    if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
+    if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot);
+    npu_op<0x18>(addr(a), addr(b));
+    return true;
+}
+
+bool npu_row_ew(const int8_t* a, const int8_t* b, int8_t* out, int n, int slot)
+{
+    if (!npu_gemm_enabled() || (n & 3) || !row_ok(a, 0) || !row_ok(b, 0) || !row_ok(out, 0)) return false;
+    npu_cache_clean();
+    int done = 0;
+    while (n - done >= 512)
+    {
+        const int rows = (n - done) / 512 < 255 ? (n - done) / 512 : 255;
+        npu_row_ew_issue(a + done, 512, b + done, 512, out + done, 512, rows, 128, slot);
+        done += rows * 512;
+    }
+    if (done < n) npu_row_ew_issue(a + done, 512, b + done, 512, out + done, 512, 1, (n - done) / 4, slot);
+    const bool ok = npu_wait();
+    npu_cache_invalidate(out, n);
+    return ok;
+}
+
+bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride, int rows, int words)
+{
+    if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
+    if (!row_ok(x, x_stride) || out_stride > 0xFFFF) return false;
+    row_cfg(out, x_stride, 0, out_stride, rows, words, 0);
+    npu_op<0x19>(addr(x), 0);
+    return true;
+}
+
+bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                          int out_stride, int rows, int words, int slot)
+{
+    if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
+    if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot);
+    npu_op<0x1B>(addr(a), addr(b));
+    return true;
+}
+
+bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
+                                 int rows, int words, int slot)
+{
+    if (!npu_gemm_enabled() || rows < 1 || rows > 128 || words < 1 || words > 128) return false;
+    if (!row_ok(a, 0) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
+    row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, slot);
+    npu_op<0x1B>(addr(a), addr(b));
+    return true;
+}
+
+bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_stride, int rows, int len,
+                       bool monotone)
+{
+    if (!npu_gemm_enabled() || rows < 1 || rows > 255 || len < 1 || len > 128) return false;
+    if (in_stride > 0xFFFF || out_stride > 0xFFFF) return false;
+    row_cfg(out, in_stride, 0, out_stride, rows, len, monotone ? 1 : 0);
+    npu_op<0x1A>(addr(in), 0);
+    return true;
 }
 
 void ew_config(int slot, const EwParams& p)

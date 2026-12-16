@@ -29,4 +29,8 @@ void tflm_register_project_ops(ProjectOpResolver* resolver)
     resolver->AddCustom(bert_fusion::kLayerNorm, &layer_norm);
     resolver->AddCustom(bert_fusion::kQkv, &qkv);
     resolver->AddCustom(bert_fusion::kAttention, &attention);
+    auto layer = bert_fusion::RegisterLayer();
+    auto embed = bert_fusion::RegisterEmbed();
+    resolver->AddCustom(bert_fusion::kLayer, &layer);
+    resolver->AddCustom(bert_fusion::kEmbed, &embed);
 }

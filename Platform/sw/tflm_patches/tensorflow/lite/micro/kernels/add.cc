@@ -88,9 +88,11 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
       if (!need_broadcast && ew_supported(ew) && (flat_size & 3) == 0 &&
           ((reinterpret_cast<uintptr_t>(in1) | reinterpret_cast<uintptr_t>(in2) |
             reinterpret_cast<uintptr_t>(out)) & 3) == 0) {
-        // Same arithmetic as AddFunc, four elements per NPU instruction.
-        ew_config(0, ew);
-        ew_run<0>(in1, in2, out, flat_size);
+        // Same arithmetic as AddFunc on the NPU elementwise unit: large tensors
+        // as DMA row jobs, small ones four elements per instruction.
+        ew_config(6, ew);
+        if (flat_size >= 2048 && npu_row_ew(in1, in2, out, flat_size, 6)) break;
+        ew_run<6>(in1, in2, out, flat_size);
         break;
       }
       if (need_broadcast) {

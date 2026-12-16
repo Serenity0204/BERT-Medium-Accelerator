@@ -12,7 +12,7 @@ W=$SIM/netlist_work
 mkdir -p "$W"
 if [ ! -f "$W/npu_funcsim.v" ] || [ -n "$(find "$SRCS" -name 'npu*.v' -newer "$W/npu_funcsim.v")" ] || [ "$SRCS/NPU.v" -nt "$W/npu_funcsim.v" ]; then
     cat > "$W/synth.tcl" <<TCL
-read_verilog [list $SRCS/NPU.v $SRCS/npu_core.v $SRCS/npu_loader.v $SRCS/npu_writer.v $SRCS/npu_ram.v $SRCS/npu_ew.v]
+read_verilog [list $SRCS/NPU.v $SRCS/npu_core.v $SRCS/npu_loader.v $SRCS/npu_writer.v $SRCS/npu_ram.v $SRCS/npu_ew.v $SRCS/npu_row.v $SRCS/npu_kmask.v]
 synth_design -top NPU -part xc7a100tcsg324-1 -mode out_of_context
 write_verilog -mode funcsim -force $W/npu_funcsim.v
 TCL

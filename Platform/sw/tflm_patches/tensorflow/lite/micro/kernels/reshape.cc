@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/micro/micro_utils.h"
+#include "npu_gemm.h"
 
 namespace tflite {
 namespace ops {
@@ -104,7 +105,11 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     // Otherwise perform reshape with copy.
     const uintptr_t src = reinterpret_cast<uintptr_t>(input->data.raw);
     const uintptr_t dst = reinterpret_cast<uintptr_t>(output->data.raw);
-    if (((src | dst | input_bytes) & 15) == 0) {
+    if (input_bytes >= 4096 && input_bytes % kNpuCopyPiece == 0 &&
+        npu_copy_rows(input->data.int8, kNpuCopyPiece, output->data.int8, kNpuCopyPiece,
+                      input_bytes / kNpuCopyPiece, kNpuCopyPiece, kNpuCopyPiece)) {
+      // Copied on the NPU.
+    } else if (((src | dst | input_bytes) & 15) == 0) {
       // Four words per iteration.
       const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
       uint32_t* d = reinterpret_cast<uint32_t*>(dst);

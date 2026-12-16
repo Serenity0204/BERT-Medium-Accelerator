@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef NPU_HOST_EMU
+#include <stdlib.h>
+#endif
 
 #include "cfu.h"
 
@@ -44,6 +47,18 @@ bool npu_wait();
 // Clean, run, wait and invalidate the output.
 bool npu_gemm(const NpuGemm& g);
 
+// Strided byte copy on the NPU: rows of len bytes from src (src_stride apart)
+// to dst (dst_stride apart). It runs as an exact identity GEMM, split into
+// column pieces of at most `piece` bytes (16, 32 or 64). Queues the commands
+// only: call npu_wait() and invalidate dst before the CPU reads it.
+// Piece width used by the TRANSPOSE and RESHAPE kernels.
+constexpr int kNpuCopyPiece = 32;
+bool npu_copy_rows_issue(const int8_t* src, int src_stride, int8_t* dst, int dst_stride,
+                         int rows, int len, int piece = 32);
+// Clean, copy, wait and invalidate.
+bool npu_copy_rows(const int8_t* src, int src_stride, int8_t* dst, int dst_stride,
+                   int rows, int len, int piece = 32);
+
 // Elementwise unit: eight slots of quantized MUL / ADD / SUB / squared-difference.
 enum class EwMode : uint32_t { Mul = 0, Add = 1, Sub = 2, SquaredDiff = 3 };
 struct EwParams
@@ -59,6 +74,9 @@ struct EwParams
 // The unit computes (a' * m) << left_shift, exact while a' << left_shift fits in 32 bits.
 inline bool ew_supported(const EwParams& p)
 {
+#ifdef NPU_HOST_EMU
+    if (getenv("NPU_EMU_NO_EWU")) return false;
+#endif
     return npu_gemm_enabled() && p.left_shift >= 0 && p.left_shift <= 21 &&
            p.a_shift <= 0 && p.b_shift <= 0 && p.out_shift <= 31 && p.out_shift >= -31 &&
            (p.mode == EwMode::Mul || p.out_shift <= 0);
@@ -141,6 +159,60 @@ inline void ew_run_scalar_b(const int8_t* a, int8_t b, int8_t* out, int n)
         words -= chunk;
     }
 }
+
+// LayerNorm (tables as for npu_row_ln_issue) of out-of-place ADD rows:
+// row r is LN(slot(a[r], b[r])), the elementwise slot computed in the row
+// unit, so the sum is never written to memory.
+bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                          int out_stride, int rows, int words, int slot);
+// Same with A rows gathered: row r of A starts at a + offset[r], the byte
+// offsets (word-aligned, < 16 MiB) written to table kRowAOffset beforehand; rows <= 128.
+bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
+                                 int rows, int words, int slot);
+// Row unit (DMA in and out, EW unit as the arithmetic pipeline).
+// Tables: 0 mean thresholds, 1 variance thresholds, 2 inverse LUT (bit 8 =
+// valid), all indexed by int8 value + 128; 3 softmax column class (0..3);
+// 4 gamma words; 5 beta words; 6 softmax pre-table (class * 256 + score + 128);
+// 7 softmax exp0; 8 softmax accum (both indexed by max - value).
+enum NpuRowTable : uint32_t
+{
+    kRowMeanThr = 0, kRowVarThr = 1, kRowInv = 2, kRowClass = 3, kRowGamma = 4, kRowBeta = 5,
+    kRowPre = 6, kRowExp0 = 7, kRowAccum = 8,
+    kRowAOffset = 9,   // byte offsets of gathered A rows (a_stride kRowGather)
+};
+inline void npu_row_table(NpuRowTable table, int index, uint32_t value)
+{
+    npu_op<0x60>(value, 0x80000000u | (static_cast<uint32_t>(table) << 16) | static_cast<uint32_t>(index));
+}
+// out[r] = slot(a[r], b[r]) over `rows` rows of `words` words. Rows must be
+// word-aligned; words <= 128, rows <= 255. Queues the job only.
+bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                      int out_stride, int rows, int words, int slot);
+// Clean, run out[i] = slot(a[i], b[i]) over n bytes (n % 4 == 0, aligned), wait, invalidate.
+bool npu_row_ew(const int8_t* a, const int8_t* b, int8_t* out, int n, int slot);
+// LayerNorm job over `rows` rows of `words` words (EW slots 0..5, tables loaded).
+bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride, int rows, int words);
+// Softmax job over `rows` rows of `len` bytes (len <= 128, any alignment),
+// tables loaded. Queues the job only. monotone: every pre table row in use is
+// non-decreasing, so the row max can come from the largest score per class.
+bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_stride, int rows, int len,
+                       bool monotone = false);
+// K-skipping. npu_kskip_record(true) clears the k-mask and records it from the
+// following GEMM: column c is set when any of its outputs differs from the
+// output zero point. After npu_wait(), npu_kskip_count() returns the number of
+// set columns K'. A GEMM issued after npu_kskip_apply(kfull) with K = K' reads
+// X and row-major W rows of kfull bytes (word-aligned) and keeps only the set
+// columns: exact when x + x_offset is zero in every dropped column.
+// npu_kskip_off() ends recording or applying. All are queued commands.
+void npu_kskip_record(bool clear);
+void npu_kskip_apply(int kfull);
+void npu_kskip_off();
+int npu_kskip_count();
+
+// NPU error flags: bit 0 read, bit 1 write, bit 2 LayerNorm hit an invalid inverse entry.
+constexpr uint32_t kNpuErrLnInverse = 4;
+// Like npu_wait() but returns the raw error flags (0 = ok), without printing.
+uint32_t npu_wait_flags();
 
 namespace tflite
 {
