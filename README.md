@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 60 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 65 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 60 MHz (WNS +0.528 ns).
+All 5 public cases pass. Timing is met at 65 MHz (WNS +0.415 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 220 ms** (1098 ms for all 5; 198 to 240 ms per sample, 13.2M cycles on average) |
+| This design | **about 204 ms** (1021 ms for all 5; 184 to 223 ms per sample, 13.3M cycles on average at 65 MHz) |
 
 Cycles per inference, measured on the board with the phase profiler (`APP_DEFINES=-DBERT_PHASE_PROF=1`):
 
@@ -31,13 +31,13 @@ The time per sample depends on the input, because the number of FFN2 columns tha
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
 | FFN1 | 4.12M | At the MAC limit: 8 × 125 × 512 × 2048 MAC / 256 per cycle |
-| FFN2 | 2.57M | k-skip; would be 4.1M without it |
-| LN2 (ADD+LayerNorm) | 1.10M | |
+| FFN2 | 2.64M | k-skip; would be 4.1M without it |
+| LN2 (ADD+LayerNorm) | 1.11M | |
 | LN1 (ADD+LayerNorm) | 1.04M | |
 | V projection, degenerate layers | 0.92M | 6 layers |
 | QKV, real-attention layers | 0.85M | 2 layers |
 | softmax | 0.60M | 2 layers × 8 heads × 125 rows |
-| P·V and output FC, degenerate layers | 0.60M | |
+| P·V and output FC, degenerate layers | 0.61M | |
 | context and output FC, real-attention layers | 0.52M | |
 | attention scores | 0.30M | |
 | Prepare tables and other per-layer work | 0.16M | |
@@ -136,6 +136,14 @@ The NPU has no hardware cache coherence.
 
 - Before a job, the driver writes back the data cache (`fence.i`).
 - After a job, it invalidates the output lines (`cbo.inval`).
+
+### CPU changes for 65 MHz
+
+The CPU's critical paths ran from the branch and D-cache decisions into the enables of the frontend instruction queue. Three changes in `Platform/hw/srcs/sources_1/imports/` fix this:
+
+- `Backend_top.v`, `RAS.v`, `PipelineCtrl.v`: the frontend redirect is `redirect_flush | RAS prediction`. The RAS prediction no longer passes through its own `redirect_flush` gate first, which the OR makes redundant. The logic is unchanged.
+- `lB_queue.v`: the instruction queue has one spare storage slot, so a write needs only `push`. It no longer depends on pop (the backend's admission decision) or on flush. The queue behaves exactly as before.
+- `PipelineCtrl.v`: a load or store directly behind another one now waits for the first to finish, instead of being admitted on the same-cycle D-cache hit. This removes the D-cache tag compare from the admission path. It costs about 1% more cycles, which the higher clock more than repays.
 
 ### Linker script
 

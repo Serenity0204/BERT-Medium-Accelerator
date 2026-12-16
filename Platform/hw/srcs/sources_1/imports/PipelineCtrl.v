@@ -107,8 +107,18 @@ module PipelineCtrl(
     output wire WB_clear,
 
     // RAS-only clear -- see the ras_clear assign below.
-    output wire ras_clear_o
+    output wire ras_clear_o,
+    // ras_clear_o without its redirect_flush term (65 MHz timing): RAS's
+    // predict pulse gated only by this is equivalent wherever it is ORed with
+    // redirect_flush (redirect_valid_o, ID_clear).
+    output wire ras_clear_nf_o
 );
+
+// Admission off the same-cycle dcache hit (mem_confirmed_hit_i) put the
+// dcache tag lookup on the path into the frontend queue enables. Off for
+// 65 MHz: a mem op right behind another now waits for the first to retire.
+localparam ADMIT_ON_HIT = 1'b0;
+wire hit_relax = mem_confirmed_hit_i & ADMIT_ON_HIT;
 
 // EX's own stall: purely "has EX finished the instruction it is holding",
 // unaffected by mem_busy_i. A mem op that just finished dispatching (its own
@@ -130,7 +140,7 @@ assign EX_en    = ~EX_own_stall;
 // non-mem and independent, or candidate is mem and the in-flight one is a
 // confirmed hit) admission proceeds even with mem_busy_i high.
 wire admit_stall = EX_own_stall |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~hit_relax) | ID_load_use_hazard_i));
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
 // It also has to fire here whenever admission is blocked (above): with
@@ -144,7 +154,7 @@ wire admit_stall = EX_own_stall |
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
 assign EX_clear = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~hit_relax) | ID_load_use_hazard_i));
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
 // that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
@@ -167,8 +177,8 @@ assign EX_clear = redirect_flush |
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_clear_o = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+assign ras_clear_nf_o = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
+assign ras_clear_o = redirect_flush | ras_clear_nf_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
 // clear is subordinate to en, so without this a wrong-path instruction

@@ -1,6 +1,12 @@
 //-----------------------------------------------------------------
 // IB Queue
 //-----------------------------------------------------------------
+// Storage has one spare slot (DEPTH + 1 entries for at most DEPTH valid ones),
+// so the slot at wr_ptr is always free and the data write needs only push_i:
+// no dependence on pop_i (the backend's admission decision) or flush_i (the
+// redirect decision), which otherwise reached every storage enable. A write
+// that is not accepted (full and no pop, or flush) lands in the free slot and
+// is never read. Pointers, count, accept and outputs behave exactly as before.
 
 module IB_queue
 #(
@@ -22,11 +28,10 @@ module IB_queue
     output [DATASIZE-1:0] data_o
 );
 
-localparam ADDRSIZE = 32;
+localparam SLOTS = DEPTH + 1;
+localparam PTR_WIDTH = $clog2(SLOTS);
 
-reg [DATASIZE-1:0] ram_q[DEPTH-1:0];
-
-localparam PTR_WIDTH = $clog2(DEPTH);
+reg [DATASIZE-1:0] ram_q[SLOTS-1:0];
 reg [PTR_WIDTH-1:0] wr_ptr;
 reg [PTR_WIDTH-1:0] rd_ptr;
 reg [CNT_WIDTH-1:0] count;
@@ -36,21 +41,20 @@ wire full  = (count == DEPTH);
 wire accept = ~full | pop_i;
 wire valid  = ~empty;
 
-integer i;
-
 assign data_o = ram_q[rd_ptr];
 assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
+
+always @(posedge clk_i) begin
+    if (push_i) ram_q[wr_ptr] <= data_i;
+end
 
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,16 +62,13 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
-            wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
+            wr_ptr <= (wr_ptr == SLOTS - 1) ? 0 : wr_ptr + 1;
         end
 
         // Pop
         if (valid && pop_i) begin
-            rd_ptr <= (rd_ptr == DEPTH - 1) ? 0 : rd_ptr + 1;
+            rd_ptr <= (rd_ptr == SLOTS - 1) ? 0 : rd_ptr + 1;
         end
-		
-
 
         // Count Element
         case ({accept && push_i, valid && pop_i})

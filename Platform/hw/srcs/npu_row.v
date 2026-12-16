@@ -299,17 +299,30 @@ module npu_row (
     function signed [7:0] smax(input signed [7:0] a, input signed [7:0] b);
         smax = a > b ? a : b;
     endfunction
+    // The class/lane decode is registered and the maxima update a cycle later
+    // (timing). The row reads cmax/cseen at least two cycles after its last
+    // word arrives (ld_busy falls, then rdy_a, then S_WAIT -> S_XM).
+    reg lq_we, lq_buf;
+    reg [3:0] lq_ok;
+    reg [1:0] lq_cls [0:3];
+    reg signed [7:0] lq_byte [0:3];
+    always @(posedge clk) begin
+        lq_buf <= lt_buf;
+        lq_ok <= {lt_ok[3], lt_ok[2], lt_ok[1], lt_ok[0]};
+        lq_cls[0] <= lt_cls[0]; lq_cls[1] <= lt_cls[1]; lq_cls[2] <= lt_cls[2]; lq_cls[3] <= lt_cls[3];
+        lq_byte[0] <= lt_byte[0]; lq_byte[1] <= lt_byte[1]; lq_byte[2] <= lt_byte[2]; lq_byte[3] <= lt_byte[3];
+    end
     wire signed [7:0] lt_m [0:3];   // per class: largest byte of this word (-128 if none)
     wire [3:0] lt_any;
     generate
         for (gj = 0; gj < 4; gj = gj + 1) begin : ltc
-            wire signed [7:0] v0 = lt_ok[0] && lt_cls[0] == gj ? lt_byte[0] : -8'sd128;
-            wire signed [7:0] v1 = lt_ok[1] && lt_cls[1] == gj ? lt_byte[1] : -8'sd128;
-            wire signed [7:0] v2 = lt_ok[2] && lt_cls[2] == gj ? lt_byte[2] : -8'sd128;
-            wire signed [7:0] v3 = lt_ok[3] && lt_cls[3] == gj ? lt_byte[3] : -8'sd128;
+            wire signed [7:0] v0 = lq_ok[0] && lq_cls[0] == gj ? lq_byte[0] : -8'sd128;
+            wire signed [7:0] v1 = lq_ok[1] && lq_cls[1] == gj ? lq_byte[1] : -8'sd128;
+            wire signed [7:0] v2 = lq_ok[2] && lq_cls[2] == gj ? lq_byte[2] : -8'sd128;
+            wire signed [7:0] v3 = lq_ok[3] && lq_cls[3] == gj ? lq_byte[3] : -8'sd128;
             assign lt_m[gj] = smax(smax(v0, v1), smax(v2, v3));
-            assign lt_any[gj] = (lt_ok[0] && lt_cls[0] == gj) || (lt_ok[1] && lt_cls[1] == gj) ||
-                                (lt_ok[2] && lt_cls[2] == gj) || (lt_ok[3] && lt_cls[3] == gj);
+            assign lt_any[gj] = (lq_ok[0] && lq_cls[0] == gj) || (lq_ok[1] && lq_cls[1] == gj) ||
+                                (lq_ok[2] && lq_cls[2] == gj) || (lq_ok[3] && lq_cls[3] == gj);
         end
     endgenerate
     reg p2v;
@@ -361,12 +374,13 @@ module npu_row (
         p1_cls <= st == S_XM ? xm_c[1:0] : col_class[x_i[6:0]];
         p1_i <= x_i[6:0];
         p2_acc <= accum[st == S_X2 && m_mono ? db : d];
-        if (lt_we) begin
-            cmax[{lt_buf, 2'd0}] <= smax(cmax[{lt_buf, 2'd0}], lt_m[0]);
-            cmax[{lt_buf, 2'd1}] <= smax(cmax[{lt_buf, 2'd1}], lt_m[1]);
-            cmax[{lt_buf, 2'd2}] <= smax(cmax[{lt_buf, 2'd2}], lt_m[2]);
-            cmax[{lt_buf, 2'd3}] <= smax(cmax[{lt_buf, 2'd3}], lt_m[3]);
-        end else if (ld_start && ld_target[2:1] == 2'b00) begin
+        if (lq_we) begin
+            cmax[{lq_buf, 2'd0}] <= smax(cmax[{lq_buf, 2'd0}], lt_m[0]);
+            cmax[{lq_buf, 2'd1}] <= smax(cmax[{lq_buf, 2'd1}], lt_m[1]);
+            cmax[{lq_buf, 2'd2}] <= smax(cmax[{lq_buf, 2'd2}], lt_m[2]);
+            cmax[{lq_buf, 2'd3}] <= smax(cmax[{lq_buf, 2'd3}], lt_m[3]);
+        end
+        if (ld_start && ld_target[2:1] == 2'b00) begin
             cmax[{ld_target[0], 2'd0}] <= -8'sd128;
             cmax[{ld_target[0], 2'd1}] <= -8'sd128;
             cmax[{ld_target[0], 2'd2}] <= -8'sd128;
@@ -408,6 +422,7 @@ module npu_row (
             ld_start <= 0;
             ld_wait <= 0;
             ld_prev <= 0;
+            lq_we <= 0;
             rdy_a <= 0;
             rdy_b <= 0;
             inuse <= 0;
@@ -423,6 +438,7 @@ module npu_row (
             ld_start <= 0;
             err_pulse <= 0;
             ld_prev <= ld_busy;
+            lq_we <= lt_we;
 
             if (start && !active) begin
                 active <= 1;
@@ -477,7 +493,7 @@ module npu_row (
             if (rb_we && ld_target[2:1] == 2'b00)
                 xsum[ld_target[0]] <= xsum[ld_target[0]] + bytesum(rb_data);
             if (ld_start && ld_target[2:1] == 2'b00) cseen[{ld_target[0], 2'd0} +: 4] <= 4'd0;
-            else if (lt_we) cseen[{lt_buf, 2'd0} +: 4] <= cseen[{lt_buf, 2'd0} +: 4] | lt_any;
+            else if (lq_we) cseen[{lq_buf, 2'd0} +: 4] <= cseen[{lq_buf, 2'd0} +: 4] | lt_any;
 
             // ---- softmax output flush (overlaps the next row's max and sum) ----
             if (fl_active && !pack_valid) begin

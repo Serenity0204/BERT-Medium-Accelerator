@@ -31,6 +31,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        clear_nf,     // clear without the redirect_flush term
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,6 +40,7 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
+    output wire        predict_valid_nf_o,  // only valid ORed with redirect_flush
     output wire [31:0] predict_pc_o
 );
 
@@ -58,6 +60,7 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 wire fire = en & ~clear;
 
 assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_nf_o = en & ~clear_nf & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin

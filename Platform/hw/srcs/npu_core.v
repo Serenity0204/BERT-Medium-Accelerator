@@ -202,9 +202,11 @@ module npu_core (
     wire [127:0] w_selw = w_rd[{c2b, c2s}];
     integer ri, ci;
     always @(posedge clk) begin
+        // x_hi * 2^16 + x_lo: the low 16 bits are x_lo sign-extended and only
+        // the top 9 bits need an add (x_hi - borrow), not a 25-bit carry chain.
         for (ri = 0; ri < 8; ri = ri + 1)
-            xa[ri] <= c2v ? $signed({x_sel[16*ri + 15], x_sel[16*ri + 8 +: 8], 16'd0}) +
-                            $signed(x_sel[16*ri +: 8]) : 25'sd0;
+            xa[ri] <= c2v ? {{x_sel[16*ri + 15], x_sel[16*ri + 8 +: 8]} - {8'd0, x_sel[16*ri + 7]},
+                             {8{x_sel[16*ri + 7]}}, x_sel[16*ri +: 8]} : 25'sd0;
         for (ci = 0; ci < 16; ci = ci + 1) begin
             wb[ci] <= w_selw[8*ci +: 8];
             x3[ci] <= c2v ? x_sel[8*ci +: 8] : 8'd0;
