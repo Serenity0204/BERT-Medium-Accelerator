@@ -52,10 +52,29 @@ wire [INDEX_WIDTH-1:0] lookup_index =
 wire [TAG_WIDTH-1:0] lookup_tag =
     lookup_pc_i[31:INDEX_WIDTH+2];
 
+// The update is applied one cycle after resolution, from registered copies,
+// so EX's branch compare and target adder do not also reach the 32 entries'
+// write enables and data in the same cycle. Entries only ever hold the fixed
+// target of a direct branch or jump at that PC, so a lookup that misses the
+// not-yet-written entry just predicts not-taken, which EX checks.
+logic        u_en;
+logic [31:0] u_pc, u_target;
+logic        u_is_jump, u_taken;
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) u_en <= 1'b0;
+    else        u_en <= update_en_i && (update_pc_i[1:0] == 2'b00);
+end
+always_ff @(posedge clk) begin
+    u_pc      <= update_pc_i;
+    u_target  <= update_target_i;
+    u_is_jump <= update_is_jump_i;
+    u_taken   <= update_taken_i;
+end
+
 wire [INDEX_WIDTH-1:0] update_index =
-    update_pc_i[INDEX_WIDTH+1:2];
+    u_pc[INDEX_WIDTH+1:2];
 wire [TAG_WIDTH-1:0] update_tag =
-    update_pc_i[31:INDEX_WIDTH+2];
+    u_pc[31:INDEX_WIDTH+2];
 wire update_entry_matches = valid_array[update_index] &&
                             (tag_array[update_index] == update_tag) &&
                             !is_jump_array[update_index];
@@ -76,24 +95,24 @@ always_comb begin
     // had just observed its first resolved outcome. Existing matching
     // conditional entries retain and update their local history.
     if (!update_entry_matches) begin
-        update_counter_d = update_taken_i ? WEAKLY_TAKEN
+        update_counter_d = u_taken ? WEAKLY_TAKEN
                                           : STRONGLY_NOT_TAKEN;
     end else begin
         case (counter_array[update_index])
             STRONGLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_NOT_TAKEN
+                update_counter_d = u_taken ? WEAKLY_NOT_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
             WEAKLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
+                update_counter_d = u_taken ? WEAKLY_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
             WEAKLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
+                update_counter_d = u_taken ? STRONGLY_TAKEN
                                                   : WEAKLY_NOT_TAKEN;
             STRONGLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
+                update_counter_d = u_taken ? STRONGLY_TAKEN
                                                   : WEAKLY_TAKEN;
             default:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
+                update_counter_d = u_taken ? WEAKLY_TAKEN
                                                   : STRONGLY_NOT_TAKEN;
         endcase
     end
@@ -104,14 +123,14 @@ always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         for (entry = 0; entry < ENTRY_NUM; entry = entry + 1)
             valid_array[entry] <= 1'b0;
-    end else if (update_en_i && (update_pc_i[1:0] == 2'b00)) begin
+    end else if (u_en) begin
         valid_array[update_index]  <= 1'b1;
-        is_jump_array[update_index] <= update_is_jump_i;
+        is_jump_array[update_index] <= u_is_jump;
         tag_array[update_index]    <= update_tag;
-        target_array[update_index] <= update_target_i;
+        target_array[update_index] <= u_target;
         // The value is irrelevant for direct jumps, but initializing it keeps
         // the entry deterministic if its instruction type later changes.
-        counter_array[update_index] <= update_is_jump_i
+        counter_array[update_index] <= u_is_jump
             ? WEAKLY_NOT_TAKEN : update_counter_d;
     end
 end

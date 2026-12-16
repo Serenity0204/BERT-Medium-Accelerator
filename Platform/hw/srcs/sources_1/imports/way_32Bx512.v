@@ -24,6 +24,11 @@
 module way_32Bx512(
     input clk,
     input cpu_wr,
+    input st_wr,         // late CPU store into the data RAM (see data_block32B)
+    input [8:0]st_idx,
+    input [2:0]st_ofs,
+    input [3:0]st_mask,
+    input [31:0]st_data,
     input mem_wr,
 	input wr_vld,
 	input wr_dty,
@@ -69,7 +74,7 @@ module way_32Bx512(
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B d_arr (.clk(clk), .cpu_wr(cpu_wr), .mem_wr(mem_wr), .mask(mask), .index(index), .word_offset(word_offset), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
+    data_block32B d_arr (.clk(clk), .st_wr(st_wr), .st_idx(st_idx), .st_ofs(st_ofs), .st_mask(st_mask), .st_data(st_data), .mem_wr(mem_wr), .index(index), .word_offset(word_offset), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
     
     // input logic //
     

@@ -202,6 +202,18 @@ module dcache_pro(
         else
             cs <= ns;
     end
+
+    // idle_r == (cs == IDLE) at all times (same edge, same ns, same reset
+    // value). The cache-input select below uses it instead of decoding cs,
+    // which took a LUT level plus a high-fanout net in front of the tag RAM
+    // address on the hit -> write-enable and hit -> load-data paths.
+    reg idle_r;
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            idle_r <= 1'b1;
+        else
+            idle_r <= (ns == IDLE);
+    end
     
 	// state transfer //
     always@(*)begin
@@ -332,7 +344,7 @@ module dcache_pro(
     
 	// Define cache input
 	always@(*)begin
-		if(cs == IDLE)begin
+		if(idle_r)begin
 			cache_tag_i = tag_i;
 			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
@@ -444,12 +456,37 @@ module dcache_pro(
     
 
     
+    // CPU store into the data RAM, applied the next cycle (see data_block32B).
+    // The dirty bit is still set in the hit cycle.
+    reg [1:0] st_wr;
+    reg [8:0] st_idx;
+    reg [2:0] st_ofs;
+    reg [3:0] st_mask;
+    reg [31:0] st_data;
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)
+            st_wr <= 2'b00;
+        else
+            st_wr <= cpu_wr;
+    end
+    always@(posedge clk)begin
+        st_idx  <= cache_idx_i;
+        st_ofs  <= cache_ofs_i;
+        st_mask <= cache_mask;
+        st_data <= cache_cpu_data_i;
+    end
+
     // instance construction //
     lru_1b lru_arr(clk, do_lru, cache_idx_i, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
         .cpu_wr(cpu_wr[0]),
+        .st_wr(st_wr[0]),
+        .st_idx(st_idx),
+        .st_ofs(st_ofs),
+        .st_mask(st_mask),
+        .st_data(st_data),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -471,6 +508,11 @@ module dcache_pro(
     way_32Bx512 way1(
         .clk(clk),
         .cpu_wr(cpu_wr[1]),
+        .st_wr(st_wr[1]),
+        .st_idx(st_idx),
+        .st_ofs(st_ofs),
+        .st_mask(st_mask),
+        .st_data(st_data),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),

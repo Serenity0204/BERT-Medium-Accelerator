@@ -101,6 +101,22 @@ module npu_loader (
     wire [10:0] burst = len_a < to_page ? len_a : to_page;
     wire row_last_burst = ar_word + burst == row_words;
 
+    // The burst arithmetic above is four adders deep. Its result is
+    // registered (q_*) and used one cycle later; calc_ok says the registered
+    // copy reflects the current AR state, i.e. that state did not change in
+    // the previous cycle. An issue leaves arvalid_r high for at least one
+    // cycle, which is the cycle the next copy is computed in, so steady-state
+    // AR issue is no slower.
+    reg [29:0] q_wa;
+    reg [8:0] q_burst;
+    reg q_last;
+    reg calc_ok;
+    always @(posedge clk) begin
+        q_wa <= cur_wa;
+        q_burst <= burst[8:0];
+        q_last <= row_last_burst;
+    end
+
     // gather: is row ar_k kept, and are ar_k..ar_k+3 all dropped
     assign mask_addr_b = ar_k[10:4];
     wire g_bit = mask_data_b[ar_k[3:0]];
@@ -134,11 +150,13 @@ module npu_loader (
     assign busy = active;
 
     reg [46:0] stage_full;
+    reg s_fire;                      // R side stage 1 holds a beat (see below)
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             active <= 0;
             phase <= PH_DONE;
             arvalid_r <= 0;
+            calc_ok <= 0;
             wr_ptr <= 0;
             rd_ptr <= 0;
             count <= 0;
@@ -146,7 +164,9 @@ module npu_loader (
             bias_clear <= 0;
         end else begin
             bias_clear <= 0;
+            calc_ok <= 1;
             if (start && !active) begin
+                calc_ok <= 0;
                 active <= 1;
                 m_mode <= mode;
                 m_buf <= wbuf;
@@ -167,7 +187,13 @@ module npu_loader (
                 clear_sel <= wbuf;
             end else if (active) begin
                 // Drop rows whose mask bit is clear (gather), or stage the next burst.
-                if (!arvalid_r && phase != PH_DONE && count < FD - 1 && g_skip_now) begin
+                // Dropping does not wait for the AR handshake: the staged
+                // burst's address, length and descriptor are already in
+                // araddr_r/arlen_r/stage_full, so the walk can move on while
+                // arvalid_r is high, and calc_ok is set again by the time the
+                // handshake completes.
+                if (phase != PH_DONE && g_skip_now) begin
+                    calc_ok <= 0;
                     if (rows_end) begin
                         if (m_bias != 32'd0) begin
                             phase <= PH_BIAS;
@@ -179,12 +205,13 @@ module npu_loader (
                         ar_k <= ar_k + g_step;
                         ar_row_addr <= ar_row_addr + (g_quad_clear ? {14'd0, m_stride, 2'b00} : {16'd0, m_stride});
                     end
-                end else if (!arvalid_r && phase != PH_DONE && count < FD - 1) begin
+                end else if (!arvalid_r && phase != PH_DONE && count < FD - 1 && calc_ok) begin
+                    calc_ok <= 0;
                     arvalid_r <= 1;
-                    araddr_r <= {cur_wa, 2'b00};
-                    arlen_r <= burst[8:0];
-                    stage_full <= {phase == PH_BIAS, ar_row, ar_word, burst[8:0], cur_mis, ar_grp};
-                    if (row_last_burst) begin
+                    araddr_r <= {q_wa, 2'b00};
+                    arlen_r <= q_burst;
+                    stage_full <= {phase == PH_BIAS, ar_row, ar_word, q_burst, cur_mis, ar_grp};
+                    if (q_last) begin
                         ar_word <= 0;
                         if (phase == PH_BIAS || rows_end) begin
                             if (phase == PH_ROWS && m_mode != 2'd0 && m_bias != 32'd0) begin
@@ -200,11 +227,11 @@ module npu_loader (
                             if (ar_row[3:0] == 4'd15) ar_grp <= ar_grp + {2'd0, m_k4};
                         end
                     end else begin
-                        ar_word <= ar_word + burst;
+                        ar_word <= ar_word + {2'd0, q_burst};
                     end
                 end
                 if (push) arvalid_r <= 0;
-                if (phase == PH_DONE && !arvalid_r && count == 0) active <= 0;
+                if (phase == PH_DONE && !arvalid_r && count == 0 && !s_fire) active <= 0;
             end
 
             if (push) begin
@@ -218,9 +245,31 @@ module npu_loader (
     end
 
     // ---------------- R side: scatter ----------------
-    wire [10:0] w_idx = h_word0 + {2'd0, beat};
+    // Stage 1 registers the beat with its descriptor fields; the scatter
+    // below (mask lookup, kept-byte ranks, lane select) runs on that copy one
+    // cycle later. busy stays high until stage 1 is empty, so every buffer
+    // write still lands before busy falls, one cycle later than before.
+    reg [31:0] s_rdata;
+    reg [1:0] s_rresp;
+    reg s_bias;
+    reg [11:0] s_row, s_grp;
+    reg [1:0] s_mis;
+    reg [10:0] s_widx;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) s_fire <= 0;
+        else s_fire <= beat_fire;
+    end
+    always @(posedge clk) begin
+        s_rdata <= rdata;
+        s_rresp <= rresp;
+        s_bias <= h_bias;
+        s_row <= h_row;
+        s_grp <= h_grp;
+        s_mis <= h_mis;
+        s_widx <= h_word0 + {2'd0, beat};
+    end
 
-    // Byte lane j of this beat holds row byte k = 4*w_idx + j - mis. Sub-bank b
+    // Byte lane j of this beat holds row byte k = 4*s_widx + j - mis. Sub-bank b
     // takes the byte with k % 4 == b, which sits in lane (b + mis) % 4.
     // Unsigned arithmetic only: a signed form of this mapping simulated
     // correctly but synthesized differently.
@@ -230,18 +279,18 @@ module npu_loader (
     genvar gl;
     generate
         for (gl = 0; gl < 4; gl = gl + 1) begin : lanes
-            wire [1:0] j = gl[1:0] + h_mis;
-            wire [12:0] e = {w_idx, 2'b00} + {11'd0, j};
+            wire [1:0] j = gl[1:0] + s_mis;
+            wire [12:0] e = {s_widx, 2'b00} + {11'd0, j};
             assign lane_j[gl] = j;
-            assign lane_k[gl] = e - {11'd0, h_mis};
-            assign lane_ok[gl] = e >= {11'd0, h_mis} && lane_k[gl] < {1'b0, m_len};
+            assign lane_k[gl] = e - {11'd0, s_mis};
+            assign lane_ok[gl] = e >= {11'd0, s_mis} && lane_k[gl] < {1'b0, m_len};
         end
     endgenerate
     // Kept-byte packing (skip mode): mask bits of this beat's four bytes.
-    assign mask_addr = w_idx[8:2];
-    wire [3:0] mk = mask_data[4 * w_idx[1:0] +: 4];
+    assign mask_addr = s_widx[8:2];
+    wire [3:0] mk = mask_data[4 * s_widx[1:0] +: 4];
     reg [11:0] rank;                 // kept bytes before this beat in the row
-    wire [11:0] rbase = w_idx == 11'd0 ? 12'd0 : rank;
+    wire [11:0] rbase = s_widx == 11'd0 ? 12'd0 : rank;
     wire [2:0] pre [0:3];
     assign pre[0] = 3'd0;
     assign pre[1] = {2'd0, mk[0]};
@@ -262,7 +311,7 @@ module npu_loader (
                 bok[b] = 1'b0;
                 for (j = 0; j < 4; j = j + 1) begin
                     if (mk[j] && ((rbase[1:0] + pre[j][1:0]) == b[1:0]) &&
-                        ({w_idx, 2'b00} + j < {2'd0, m_len})) begin
+                        ({s_widx, 2'b00} + j < {2'd0, m_len})) begin
                         bl[b] = j[1:0];
                         bk[b] = {1'b0, rbase} + {10'd0, pre[j]};
                         bok[b] = 1'b1;
@@ -289,35 +338,35 @@ module npu_loader (
             x_we <= 0;
             w_we <= 0;
             bias_we <= 0;
-            err_pulse <= beat_fire && rresp != 2'b00;
+            err_pulse <= s_fire && s_rresp != 2'b00;
             w_sel <= m_buf;
             bias_sel <= m_buf;
-            if (beat_fire && !h_bias) rank <= rbase + {9'd0, kept};
-            if (beat_fire) begin
+            if (s_fire && !s_bias) rank <= rbase + {9'd0, kept};
+            if (s_fire) begin
                 if (m_mode == 2'd3) begin
                     rb_we <= 1;
-                    rb_addr <= w_idx[6:0];
-                    rb_data <= rdata;
-                end else if (h_bias) begin
+                    rb_addr <= s_widx[6:0];
+                    rb_data <= s_rdata;
+                end else if (s_bias) begin
                     bias_we <= 1;
-                    bias_idx <= w_idx[3:0];
-                    bias_data <= rdata;
+                    bias_idx <= s_widx[3:0];
+                    bias_data <= s_rdata;
                 end else if (m_mode == 2'd2) begin
                     for (b = 0; b < 4; b = b + 1) begin
-                        w_we[16*b +: 16] <= (h_row[1:0] == b) ? (16'h000F << (4 * w_idx[1:0])) : 16'h0000;
-                        w_addr[9*b +: 9] <= h_row[10:2];
-                        w_data[128*b +: 128] <= {4{rdata}};
+                        w_we[16*b +: 16] <= (s_row[1:0] == b) ? (16'h000F << (4 * s_widx[1:0])) : 16'h0000;
+                        w_addr[9*b +: 9] <= s_row[10:2];
+                        w_data[128*b +: 128] <= {4{s_rdata}};
                     end
                 end else begin
                     for (b = 0; b < 4; b = b + 1) begin
                         if (m_mode == 2'd0) begin
-                            x_we[16*b +: 16] <= bok[b] ? (16'd1 << h_row[3:0]) : 16'd0;
-                            x_addr[11*b +: 11] <= h_grp[10:0] + bk[b][12:2];
-                            x_data[128*b +: 128] <= {16{rdata[8*bl[b] +: 8]}};
+                            x_we[16*b +: 16] <= bok[b] ? (16'd1 << s_row[3:0]) : 16'd0;
+                            x_addr[11*b +: 11] <= s_grp[10:0] + bk[b][12:2];
+                            x_data[128*b +: 128] <= {16{s_rdata[8*bl[b] +: 8]}};
                         end else begin
-                            w_we[16*b +: 16] <= bok[b] ? (16'd1 << h_row[3:0]) : 16'd0;
+                            w_we[16*b +: 16] <= bok[b] ? (16'd1 << s_row[3:0]) : 16'd0;
                             w_addr[9*b +: 9] <= bk[b][10:2];
-                            w_data[128*b +: 128] <= {16{rdata[8*bl[b] +: 8]}};
+                            w_data[128*b +: 128] <= {16{s_rdata[8*bl[b] +: 8]}};
                         end
                     end
                 end

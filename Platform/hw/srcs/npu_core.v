@@ -61,9 +61,9 @@ module npu_core (
     // k-skip recording: RUN i covers output columns 16i..16i+15 since rec_reset
     input rec_en,
     input rec_reset,
-    output rec_we,
-    output [6:0] rec_blk,
-    output [3:0] rec_col
+    output reg rec_we,
+    output reg [6:0] rec_blk,
+    output reg [3:0] rec_col
 );
     // ---------------- operand buffers ----------------
     // X: bank k%4, word grp + k/4, lane r%16 (16 tokens per group).
@@ -371,9 +371,17 @@ module npu_core (
     end
     always @(posedge clk) if (qv[NS]) rowbuf <= row_next;
     assign row_push = qv[NS] && qe[NS];
-    assign rec_we = rec_en && qv[NS] && {1'b0, qc[NS]} < qn[NS] && q6_c[7:0] != zp[7:0];
-    assign rec_blk = qb[NS];
-    assign rec_col = qc[NS];
+    // Registered one stage: the k-mask update (a read-modify-write of a
+    // distributed RAM) no longer follows the requantize clamp in the same
+    // cycle. The mask is read only by a later job, long after this one drains.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rec_we <= 0;
+        else rec_we <= rec_en && qv[NS] && {1'b0, qc[NS]} < qn[NS] && q6_c[7:0] != zp[7:0];
+    end
+    always @(posedge clk) begin
+        rec_blk <= qb[NS];
+        rec_col <= qc[NS];
+    end
 
     reg [164:0] fifo [0:FD-1];
     reg [2:0] f_wr, f_rd;
@@ -398,7 +406,7 @@ module npu_core (
     assign row_vc = fifo[f_rd][164:160];
 
     assign idle = !run && !cap_pending && !p_hold && !drain_busy && inflight == 0 &&
-                  !c1v && !c2v && !c3v && !c4v && !c5v && f_count == 0;
+                  !c1v && !c2v && !c3v && !c4v && !c5v && f_count == 0 && !rec_we;
 endmodule
 
 

@@ -82,7 +82,7 @@ module npu_ew (
     // slot while its items are in flight). Input scaling uses
     // (a' << L1) * m1 == (a' * m1) << L1, exact while a' << L1 fits in 32 bits
     // (L1 <= 21, checked by software), so the multiplier is only 10 x 32 bits.
-    localparam DEPTH = 12;
+    localparam DEPTH = 13;
     reg [DEPTH:1] v;
     reg [2:0] sl [1:DEPTH];
 
@@ -93,11 +93,12 @@ module npu_ew (
     reg signed [31:0] s4a [0:3], s4b [0:3];
     reg signed [31:0] s5a [0:3], s5b [0:3];
     reg signed [31:0] s6r [0:3];
-    reg signed [31:0] s7x [0:3];
-    reg signed [63:0] s8m [0:3], s9m [0:3];
-    reg signed [31:0] s10t [0:3];
-    reg signed [31:0] s11q [0:3];
-    reg [7:0] s12o [0:3];
+    reg signed [31:0] s7q [0:3];
+    reg signed [31:0] s8x [0:3];
+    reg signed [63:0] s9m [0:3], s10m [0:3];
+    reg signed [31:0] s11t [0:3];
+    reg signed [31:0] s12q [0:3];
+    reg [7:0] s13o [0:3];
 
     integer i;
     always @(posedge clk or negedge rst_n) begin
@@ -135,18 +136,20 @@ module npu_ew (
                 ADD: s6r[i] <= s5a[i] + s5b[i];
                 default: s6r[i] <= s5a[i] - s5b[i];
             endcase
-            // S7: square, output pre-shift
+            // S7: square; S8: output pre-shift (split so the square's DSP
+            // cascade does not feed the shifter and the next DSP in one cycle)
             raw2 = p_mode[sl[6]] == SQD ? s6r[i] * s6r[i] : s6r[i];
-            s7x[i] <= raw2 <<< p_lo[sl[6]];
-            // S8, S9: output multiply (two register stages for the DSP cascade)
-            s8m[i] <= s7x[i] * p_mo[sl[7]];
-            s9m[i] <= s8m[i];
-            // S10, S11, S12
-            s10t[i] <= srdhm_finish(s9m[i]);
-            s11q[i] <= rdbp(s10t[i], p_ro[sl[10]]);
-            o_full = s11q[i] + p_zo[sl[11]];
-            o_lo = o_full < p_min[sl[11]] ? p_min[sl[11]] : o_full;
-            s12o[i] <= (o_lo > p_max[sl[11]] ? p_max[sl[11]] : o_lo);
+            s7q[i] <= raw2;
+            s8x[i] <= s7q[i] <<< p_lo[sl[7]];
+            // S9, S10: output multiply (two register stages for the DSP cascade)
+            s9m[i] <= s8x[i] * p_mo[sl[8]];
+            s10m[i] <= s9m[i];
+            // S11, S12, S13
+            s11t[i] <= srdhm_finish(s10m[i]);
+            s12q[i] <= rdbp(s11t[i], p_ro[sl[11]]);
+            o_full = s12q[i] + p_zo[sl[12]];
+            o_lo = o_full < p_min[sl[12]] ? p_min[sl[12]] : o_full;
+            s13o[i] <= (o_lo > p_max[sl[12]] ? p_max[sl[12]] : o_lo);
         end
     end
 
@@ -168,7 +171,7 @@ module npu_ew (
             inflight <= 0;
         end else begin
             if (done_s) begin
-                fifo[f_wr] <= {s12o[3], s12o[2], s12o[1], s12o[0]};
+                fifo[f_wr] <= {s13o[3], s13o[2], s13o[1], s13o[0]};
                 f_wr <= f_wr + 5'd1;
             end
             if (pop) f_rd <= f_rd + 5'd1;

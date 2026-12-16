@@ -20,21 +20,31 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
+// CPU stores arrive one cycle late, from registers (st_*), so the store-hit
+// decision does not drive the BRAM write enables and data in the same cycle
+// as the tag compare. They use their own write address (st_idx); reads keep
+// using index. A read of the same set in the cycle of the late write is
+// served by SDPBRAMD's same-address bypass. A line refill (mem_wr) never
+// coincides with a late store: that comes the cycle after an IDLE hit or
+// RECOMP, and the cache is in IDLE then.
 module data_block32B(
     input clk,
-    input cpu_wr,
+    input st_wr,
+    input [8:0]st_idx,
+    input [2:0]st_ofs,
+    input [3:0]st_mask,
+    input [31:0]st_data,
     input mem_wr,
-    input [3:0]mask,
     input [8:0]index,
     input [2:0]word_offset, 
-    input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
     output [31:0]cpu_data_o,
     output [255:0]mem_data_o
     );
     
     // parameter definition //
-    wire [7:0] word_ena = (1 << word_offset);
+    wire [7:0] word_ena = (1 << st_ofs);
+    wire [8:0] waddr = st_wr ? st_idx : index;
     wire [31:0] word_o [0:7];
     reg  [3:0] wea [0:7];
     reg [31:0] data_i[0:7];
@@ -43,9 +53,9 @@ module data_block32B(
     integer i;
     always@(*)begin
         for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
+            if(st_wr)begin
+                wea[i] = word_ena[i] ? st_mask : 0;
+                data_i[i] = st_data; end
             else if(mem_wr)begin
                 wea[i] = 4'hf;
                 data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
@@ -63,7 +73,7 @@ module data_block32B(
             ) b (
                 .clk(clk), 
                 .we(wea[j]), 
-                .waddr(index), 
+                .waddr(waddr), 
                 .din(data_i[j]), 
                 .raddr(index), 
                 .dout(word_o[j])
