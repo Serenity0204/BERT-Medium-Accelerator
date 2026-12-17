@@ -298,16 +298,21 @@ module npu_core (
     wire d_step = drain_busy && (dp != 3'd0 || row_start_ok);
     wire row_push;
 
-    // drain pipeline: stage 1 reads the tile, stages 2-3 add the offset terms,
-    // stages 4-8 requantize (q2..q6 of the reference sequence). Lane l of a
-    // step handles column 2 dp + l.
-    localparam NS = 8;
+    // drain pipeline: stage 1 reads the tile, stage 2 adds the bias, stages
+    // 3-4 add the offset terms, stages 5-9 requantize (q2..q6 of the reference
+    // sequence), stage 10 holds the clamped byte. Lane l of a step handles column 2 dp + l. All reads of the
+    // captured tile happen in the d_step cycle, as before.
+    localparam NS = 10;
     reg qv [1:NS];
     reg [2:0] qp [1:NS];
     reg qe [1:NS];
     reg [31:0] qa [1:NS];
     reg [4:0] qn [1:NS];
     reg [6:0] qb [1:NS];
+    reg signed [27:0] s0 [0:1];
+    reg signed [31:0] b0 [0:1];
+    reg signed [19:0] cw0 [0:1];
+    reg signed [19:0] rx0;
     reg signed [31:0] s1 [0:1], s2 [0:1], s3 [0:1];
     reg signed [19:0] cw1 [0:1];
     reg signed [19:0] rx1;
@@ -316,6 +321,7 @@ module npu_core (
     reg signed [31:0] q2x [0:1];
     reg signed [63:0] q3x [0:1], q4x [0:1];
     reg signed [31:0] q5x [0:1], q6x [0:1];
+    reg [7:0] c7 [0:1];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -378,12 +384,17 @@ module npu_core (
 
     integer ql;
     always @(posedge clk) begin
-        rx1 <= rx_sh[dr];
+        rx0 <= rx_sh[dr];
+        rx1 <= rx0;
         pb2 <= rx1 * w_off;
         for (ql = 0; ql < 2; ql = ql + 1) begin
-            // 1: tile value + bias, and the sums its offset terms need
-            s1[ql] <= {{4{shadow[{dr, dp, ql[0]}][27]}}, shadow[{dr, dp, ql[0]}]} + bias_sh[{dp, ql[0]}];
-            cw1[ql] <= cw_sh[{dp, ql[0]}];
+            // 1: tile value, bias and the sums its offset terms need
+            s0[ql] <= shadow[{dr, dp, ql[0]}];
+            b0[ql] <= bias_sh[{dp, ql[0]}];
+            cw0[ql] <= cw_sh[{dp, ql[0]}];
+            // 2: tile value + bias
+            s1[ql] <= {{4{s0[ql][27]}}, s0[ql]} + b0[ql];
+            cw1[ql] <= cw0[ql];
             // 2: offset products
             s2[ql] <= s1[ql];
             pa2[ql] <= cw1[ql] * x_off;
@@ -395,6 +406,8 @@ module npu_core (
             q4x[ql] <= q3x[ql];
             q5x[ql] <= q4n_r[ql][62:31];
             q6x[ql] <= q5_res[ql];
+            // 9: zero point + activation clamp
+            c7[ql] <= q6_c[ql][7:0];
         end
     end
 
@@ -403,13 +416,13 @@ module npu_core (
     reg [127:0] row_next;
     always @* begin
         row_next = rowbuf;
-        row_next[16*qp[NS] +: 16] = {q6_c[1][7:0], q6_c[0][7:0]};
+        row_next[16*qp[NS] +: 16] = {c7[1], c7[0]};
     end
     always @(posedge clk) if (qv[NS]) rowbuf <= row_next;
     assign row_push = qv[NS] && qe[NS];
     wire [1:0] rec_set;
-    assign rec_set[0] = {1'b0, qp[NS], 1'b0} < qn[NS] && q6_c[0][7:0] != zp[7:0];
-    assign rec_set[1] = {1'b0, qp[NS], 1'b1} < qn[NS] && q6_c[1][7:0] != zp[7:0];
+    assign rec_set[0] = {1'b0, qp[NS], 1'b0} < qn[NS] && c7[0] != zp[7:0];
+    assign rec_set[1] = {1'b0, qp[NS], 1'b1} < qn[NS] && c7[1] != zp[7:0];
     // Registered one stage: the k-mask update (a read-modify-write of a
     // distributed RAM) no longer follows the requantize clamp in the same
     // cycle. The mask is read only by a later job, long after this one drains.

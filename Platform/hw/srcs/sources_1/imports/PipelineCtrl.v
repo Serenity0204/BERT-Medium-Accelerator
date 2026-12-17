@@ -91,6 +91,7 @@ module PipelineCtrl(
     // redirect_flush (RAS.v's predict_valid_o is gated by the same EX_clear
     // that redirect_flush drives, so a real flush this cycle forces it low).
     input  wire ras_redirect_valid_i,
+    input  wire redirect_shadow_i,  // a redirect was sent last cycle (see Frontend_top.v)
 
     // ---- frontend handshake ----
     output wire req_inst_o,
@@ -186,7 +187,7 @@ assign ras_clear_o = redirect_flush | ras_clear_nf_o;
 // it would just sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
 assign ID_en    = (~admit_stall) | redirect_flush;
-assign ID_clear = redirect_flush | ras_redirect_valid_i;
+assign ID_clear = redirect_flush | ras_redirect_valid_i | redirect_shadow_i;
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
 //  - hold:   mem_busy_reg_i high -- frozen, same as before (the in-flight mem
@@ -219,20 +220,12 @@ assign MEM_clear = buffer_valid_i ? 1'b0 : ~EX_has_result;
 assign WB_en    = 1'b1;
 assign WB_clear = 1'b0;
 
-// Do not pop the frontend on the cycle a redirect is issued: that entry is
-// from the wrong path and is about to be flushed anyway.
-//
-// Deliberately NOT also gated on ras_redirect_valid_i here (unlike
-// ID_clear below): req_inst_o fans out to every entry of the frontend's
-// 16-deep instruction buffer (Inst_buf.v's pop_i), so tying it to
-// ras_redirect_valid_i -- which depends on EX_clear's full mem-busy/hazard
-// chain -- created a 21-logic-level, ~17ns critical path and blew timing
-// by -2.8ns (1808 failing endpoints) the first time this was tried. Safe
-// to omit: if req_inst_o wrongly pops one stale entry on a RAS-redirect
-// cycle, that entry is discarded harmlessly -- ID_clear (below) still
-// squashes it from ever becoming a real instruction, and the frontend's
-// own ibuf_flush_o (driven by the same redirect_valid_o that carries this
-// RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+// Pop whenever ID can take an instruction, with no redirect term. An
+// instruction popped in a redirect cycle or in the cycle after it (when the
+// frontend, which acts on redirects one cycle late, still shows wrong-path
+// entries) is discarded by ID_clear, and the frontend flushes the rest of
+// the queue. req_inst_o fans out to the whole 16-entry instruction buffer,
+// so keeping the branch decision out of it keeps that path short.
+assign req_inst_o = inst_rdy_i & ~admit_stall;
 
 endmodule

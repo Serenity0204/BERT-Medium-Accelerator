@@ -91,7 +91,7 @@ module npu_row (
     input row_ready,
 
     // X buffer (fwd): word w of output row r -> X word (r / 16) * words + w, lane r % 16
-    output reg fx_we,
+    (* max_fanout = 24 *) output reg fx_we,
     output reg [3:0] fx_lane,
     output reg [11:0] fx_addr,
     output reg [31:0] fx_data

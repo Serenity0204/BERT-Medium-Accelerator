@@ -31,6 +31,9 @@ module dcache_pro(
     input cpu_req_wr,
     input cpu_req_rd,
 	output reg [31:0]cpu_data_o,
+	output [31:0]cpu_data0_o,     // way 0 and way 1 words and the way select:
+	output [31:0]cpu_data1_o,     // cpu_data_o == cpu_data_sel_o ? cpu_data1_o : cpu_data0_o
+	output cpu_data_sel_o,
     output dcache_rdy_o,
 	output reg dcache_data_vld_o,
 	output reg [1:0]d_exception,
@@ -436,6 +439,9 @@ module dcache_pro(
     always@(*)begin
             cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
     end
+    assign cpu_data0_o = cpu_data_o0;
+    assign cpu_data1_o = cpu_data_o1;
+    assign cpu_data_sel_o = match1;
 	
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)

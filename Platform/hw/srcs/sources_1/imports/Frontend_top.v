@@ -45,6 +45,27 @@ wire        ibus_flush;
 wire        ibus_invld;
 wire        flush_status;
 
+// The backend's redirect (and the fence.i invalidate that comes with it)
+// takes effect here one cycle late. The redirect decision comes from the EX
+// branch compare, and feeding it straight into the PC, the I-bus flush and
+// the instruction queue made that the CPU's longest path. During the extra
+// cycle the frontend may still fetch, push or hand over wrong-path
+// instructions; the backend clears ID for that cycle (redirect_shadow in
+// Backend_top.v), and the queue is flushed at its end.
+reg        redirect_r, invalidate_r;
+reg [31:0] redirect_pc_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        redirect_r    <= 1'b0;
+        invalidate_r  <= 1'b0;
+        redirect_pc_r <= 32'd0;
+    end else begin
+        redirect_r    <= redirect_valid_i;
+        invalidate_r  <= invalidate_i;
+        redirect_pc_r <= redirect_pc_i;
+    end
+end
+
 wire        btb_lookup_hit;
 wire        btb_lookup_predict_taken;
 wire        btb_lookup_is_jump;
@@ -73,7 +94,7 @@ reg        issued_pred_taken;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         issued_pred_taken <= 1'b0;
-    end else if (redirect_valid_i || invalidate_i) begin
+    end else if (redirect_r || invalidate_r) begin
         issued_pred_taken <= 1'b0;
     end else if (fetch_valid && ibus_ready) begin
         issued_pred_taken <= prediction_taken;
@@ -83,11 +104,11 @@ end
     Fetch_ctrl m_fetch_ctrl (
         .clk                (clk),
         .rst_n              (rst_n),
-        .redirect_valid_i   (redirect_valid_i),
-        .redirect_pc_i      (redirect_pc_i),
+        .redirect_valid_i   (redirect_r),
+        .redirect_pc_i      (redirect_pc_r),
         .prediction_taken_i (prediction_taken),
         .prediction_target_i(btb_lookup_target),
-        .invalidate_i       (invalidate_i),
+        .invalidate_i       (invalidate_r),
         .invalid_complete   (invalid_complete),
         .ibuf_ready_i       (ibuf_ready),
         .ibuf_almost_full_i (ibuf_almost_full), 

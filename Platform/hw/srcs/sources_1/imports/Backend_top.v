@@ -178,6 +178,14 @@ assign redirect_pc_o    = redirect_flush
 
 assign invalidate_o = fencei_flush;
 
+// The frontend acts on a redirect one cycle late (Frontend_top.v), so ID is
+// cleared for one more cycle to drop what it hands over meanwhile.
+reg redirect_shadow;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) redirect_shadow <= 1'b0;
+    else        redirect_shadow <= redirect_valid_o;
+end
+
 // fence.i redirects/invalidates the I-cache from EX, but the stored code may still
 // sit dirty in the D-cache: block I-cache refills until MEM's clean_all walk is done.
 // Plain fence also sets fetch_invalid but never reaches the walk, so it is excluded.
@@ -209,6 +217,7 @@ PipelineCtrl m_PipelineCtrl(
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid_nf),   // ORed with redirect_flush there
+    .redirect_shadow_i (redirect_shadow),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -614,7 +623,8 @@ wire        mem_busy;
 // hit -- lets PipelineCtrl.v admit a second mem op back-to-back instead of
 // fully serializing (see MEM.v's mem_confirmed_hit_o header comment).
 wire        mem_confirmed_hit;
-wire [31:0] dcache_in_value_i;
+wire [31:0] dcache_in_value_i, dcache_in_value0, dcache_in_value1;
+wire        dcache_in_sel;
 wire        dcache_in_valid_i;
 wire        dcache_hit_o;
 
@@ -643,7 +653,8 @@ MEM m_MEM (
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
-    .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
+    .dcache_resp_data_i  (dcache_in_value_i),
+    .dcache_resp_data0_i (dcache_in_value0), .dcache_resp_data1_i (dcache_in_value1), .dcache_resp_sel_i (dcache_in_sel), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
@@ -695,7 +706,8 @@ wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_resu
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
-    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
+    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i),
+    .cpu_data0_o (dcache_in_value0), .cpu_data1_o (dcache_in_value1), .cpu_data_sel_o (dcache_in_sel), .dcache_rdy_o      (),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
     .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
     .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),

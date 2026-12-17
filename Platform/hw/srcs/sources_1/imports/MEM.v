@@ -91,6 +91,9 @@ module MEM
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
     ,input           dcache_clean_done_i
     ,input   [31:0]  dcache_resp_data_i
+    ,input   [31:0]  dcache_resp_data0_i   // the two ways' words; dcache_resp_data_i is
+    ,input   [31:0]  dcache_resp_data1_i   // dcache_resp_sel_i ? data1 : data0
+    ,input           dcache_resp_sel_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
 
@@ -301,24 +304,34 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-reg [31:0] mem_fast_value_r;
-always @(*) begin
-    case (reg_mem_mask_i)
-        4'b0001: mem_fast_value_r = {24'b0, dcache_resp_data_i[ 7: 0]};
-        4'b0010: mem_fast_value_r = {24'b0, dcache_resp_data_i[15: 8]};
-        4'b0100: mem_fast_value_r = {24'b0, dcache_resp_data_i[23:16]};
-        4'b1000: mem_fast_value_r = {24'b0, dcache_resp_data_i[31:24]};
-        4'b0011: mem_fast_value_r = {16'b0, dcache_resp_data_i[15: 0]};
-        4'b0110: mem_fast_value_r = {16'b0, dcache_resp_data_i[23: 8]};
-        4'b1100: mem_fast_value_r = {16'b0, dcache_resp_data_i[31:16]};
-        4'b1111: mem_fast_value_r = dcache_resp_data_i;
-        default: mem_fast_value_r = dcache_resp_data_i;
-    endcase
-    if (mem_fast_sign && mem_fast_lh && mem_fast_value_r[15])
-        mem_fast_value_r = {16'hFFFF, mem_fast_value_r[15:0]};
-    else if (mem_fast_sign && mem_fast_lb && mem_fast_value_r[7])
-        mem_fast_value_r = {24'hFFFFFF, mem_fast_value_r[7:0]};
-end
+// The extraction runs on both ways' words and the way select (the late tag
+// compare) picks the result last, so the compare is not in front of the
+// byte select and sign extension. Same value as extracting from
+// dcache_resp_data_i.
+function [31:0] fast_extract(input [31:0] d, input [3:0] mask, input sign, input lb, input lh);
+    reg [31:0] v;
+    begin
+        case (mask)
+            4'b0001: v = {24'b0, d[ 7: 0]};
+            4'b0010: v = {24'b0, d[15: 8]};
+            4'b0100: v = {24'b0, d[23:16]};
+            4'b1000: v = {24'b0, d[31:24]};
+            4'b0011: v = {16'b0, d[15: 0]};
+            4'b0110: v = {16'b0, d[23: 8]};
+            4'b1100: v = {16'b0, d[31:16]};
+            4'b1111: v = d;
+            default: v = d;
+        endcase
+        if (sign && lh && v[15])
+            v = {16'hFFFF, v[15:0]};
+        else if (sign && lb && v[7])
+            v = {24'hFFFFFF, v[7:0]};
+        fast_extract = v;
+    end
+endfunction
+wire [31:0] mem_fast_value0 = fast_extract(dcache_resp_data0_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh);
+wire [31:0] mem_fast_value1 = fast_extract(dcache_resp_data1_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh);
+wire [31:0] mem_fast_value_r = dcache_resp_sel_i ? mem_fast_value1 : mem_fast_value0;
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :

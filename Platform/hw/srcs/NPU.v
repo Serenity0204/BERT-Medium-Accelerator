@@ -141,7 +141,8 @@ module NPU (
     // ---------------- command queue ----------------
     localparam QD = 16;
     reg [70:0] queue [0:QD-1];
-    reg [3:0] q_wr, q_rd;
+    reg [3:0] q_wr;
+    (* max_fanout = 24 *) reg [3:0] q_rd;
     reg [4:0] q_count;
     wire q_full = q_count == QD;
     wire q_empty = q_count == 0;

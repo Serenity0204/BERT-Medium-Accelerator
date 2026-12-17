@@ -65,17 +65,17 @@ module npu_ew (
         end
     endfunction
 
-    function signed [31:0] rdbp(input signed [31:0] x, input [4:0] e);
-        reg signed [31:0] mask, rem, thr, shr;
+
+    // rdbp with the mask (1 << e) - 1 supplied by the caller
+    function signed [31:0] rdbp_m(input signed [31:0] x, input [4:0] e, input signed [31:0] mask);
+        reg signed [31:0] rem, thr, shr;
         begin
-            mask = (32'sd1 <<< e) - 32'sd1;
             rem = x & mask;
             thr = (mask >>> 1) + $signed({31'd0, x[31]});
             shr = x >>> e;
-            rdbp = shr + $signed({31'd0, rem > thr});
+            rdbp_m = shr + $signed({31'd0, rem > thr});
         end
     endfunction
-
     // ---------------- pipeline ----------------
     // The slot index travels with each item; parameters are read from the slot
     // registers at the stage that needs them (software does not reconfigure a
@@ -84,6 +84,22 @@ module npu_ew (
     // (L1 <= 21, checked by software), so the multiplier is only 10 x 32 bits.
     localparam DEPTH = 13;
     reg [DEPTH:1] v;
+    // Input register (S0): the operands come straight from the row unit's
+    // buffer reads or the CFU, so S1's offset add starts from a register.
+    // can_push counts an item as in flight from push() on, so the extra stage
+    // needs no change there.
+    reg push_q;
+    reg [2:0] slot_q;
+    reg [31:0] a4_q, b4_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) push_q <= 1'b0;
+        else push_q <= push;
+    end
+    always @(posedge clk) begin
+        slot_q <= slot;
+        a4_q <= a4;
+        b4_q <= b4;
+    end
     reg [2:0] sl [1:DEPTH];
 
     reg signed [9:0] s1a [0:3], s1b [0:3];
@@ -103,18 +119,31 @@ module npu_ew (
     integer i;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) v <= 0;
-        else v <= {v[DEPTH-1:1], push};
+        else v <= {v[DEPTH-1:1], push_q};
     end
 
+    // Shift amounts and masks of the two rounding stages (S5, S12), read from
+    // the slot one stage early (the slot moves one stage every cycle), so the
+    // slot-table read and the mask are not in front of the rounding.
+    reg [4:0] e_r1, e_r2, e_ro;
+    reg signed [31:0] k_r1, k_r2, k_ro;
+    always @(posedge clk) begin
+        e_r1 <= p_r1[sl[3]];
+        e_r2 <= p_r2[sl[3]];
+        e_ro <= p_ro[sl[10]];
+        k_r1 <= (32'sd1 <<< p_r1[sl[3]]) - 32'sd1;
+        k_r2 <= (32'sd1 <<< p_r2[sl[3]]) - 32'sd1;
+        k_ro <= (32'sd1 <<< p_ro[sl[10]]) - 32'sd1;
+    end
     reg signed [31:0] raw2;
     reg signed [31:0] o_full, o_lo;
     always @(posedge clk) begin
-        sl[1] <= slot;
+        sl[1] <= slot_q;
         for (i = 2; i <= DEPTH; i = i + 1) sl[i] <= sl[i - 1];
         for (i = 0; i < 4; i = i + 1) begin
             // S1: operand offsets
-            s1a[i] <= $signed({{2{a4[8*i + 7]}}, a4[8*i +: 8]}) + p_oa[slot];
-            s1b[i] <= $signed({{2{b4[8*i + 7]}}, b4[8*i +: 8]}) + p_ob[slot];
+            s1a[i] <= $signed({{2{a4_q[8*i + 7]}}, a4_q[8*i +: 8]}) + p_oa[slot_q];
+            s1b[i] <= $signed({{2{b4_q[8*i + 7]}}, b4_q[8*i +: 8]}) + p_ob[slot_q];
             // S2: products
             s2a[i] <= s1a[i] * p_m1[sl[1]];
             s2b[i] <= s1b[i] * p_m2[sl[1]];
@@ -127,8 +156,8 @@ module npu_ew (
             s4a[i] <= srdhm_finish(s3a[i]);
             s4b[i] <= srdhm_finish(s3b[i]);
             s4p[i] <= s3p[i];
-            s5a[i] <= rdbp(s4a[i], p_r1[sl[4]]);
-            s5b[i] <= rdbp(s4b[i], p_r2[sl[4]]);
+            s5a[i] <= rdbp_m(s4a[i], e_r1, k_r1);
+            s5b[i] <= rdbp_m(s4b[i], e_r2, k_r2);
             s5p[i] <= s4p[i];
             // S6: combine
             case (p_mode[sl[5]])
@@ -146,7 +175,7 @@ module npu_ew (
             s10m[i] <= s9m[i];
             // S11, S12, S13
             s11t[i] <= srdhm_finish(s10m[i]);
-            s12q[i] <= rdbp(s11t[i], p_ro[sl[11]]);
+            s12q[i] <= rdbp_m(s11t[i], e_ro, k_ro);
             o_full = s12q[i] + p_zo[sl[12]];
             o_lo = o_full < p_min[sl[12]] ? p_min[sl[12]] : o_full;
             s13o[i] <= (o_lo > p_max[sl[12]] ? p_max[sl[12]] : o_lo);

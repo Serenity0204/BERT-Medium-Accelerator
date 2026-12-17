@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 75 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 80 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 75 MHz (WNS +0.185 ns, WHS +0.005 ns).
+All 5 public cases pass. Timing is met at 80 MHz (WNS +0.159 ns, WHS +0.010 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 155 ms** (774 ms for all 5; 144 to 165 ms per sample, 11.6M cycles on average at 75 MHz) |
+| This design | **about 146 ms** (731 ms for all 5; 136 to 156 ms per sample, 11.7M cycles on average at 80 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns that the k-skip drops differs.
 
@@ -132,7 +132,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | LayerNorm pass overlap | A LayerNorm pass whose result goes back into the row buffer starts while the previous pass is still draining the EW pipeline. |
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
 
-### NPU pipeline changes for 70 and 75 MHz
+### NPU pipeline changes for 70, 75 and 80 MHz
 
 Each change shortens a path that was too long. None changes a result.
 
@@ -143,6 +143,9 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_core.v`: bias words from the loader are registered before they are written into the bias registers.
 - `npu_row.v`: the reciprocal steps of softmax read the rounded product from the pass-3 pipeline register (`q4r`) instead of recomputing it. The value is the same and is ready in the same cycle.
 - `npu_loader.v`: in gather mode, the end-of-rows compares for a step of 1 and of 4 run in parallel with the k-mask lookup, which then picks one.
+- `npu_ew.v`: the inputs are registered before the first stage (14 stages). The rounding shift amounts and masks are computed from the parameters one stage ahead, so the rounding step no longer starts with a table lookup.
+- `npu_core.v`: the drain pipeline has 10 stages instead of 8. The tile read and the bias add are separate stages, and the zero-point clamp result is registered before row assembly and the k-mask update.
+- `NPU.v`, `npu_row.v`: the command-queue read pointer and the row unit's X-buffer write enable carry a `max_fanout` attribute, so synthesis replicates their drivers.
 
 ## Software
 
@@ -158,7 +161,7 @@ The NPU has no hardware cache coherence.
 - After a job, it invalidates the output lines (`cbo.inval`).
 - Inside the fused encoder layers, the full write-back runs only before the first layer. Later layers read and write only NPU-written buffers, so they clean just the one CPU-written softmax row of a degenerate layer (`cbo.clean` per line). A `fence.i` costs about 3000 cycles and also empties the I-cache.
 
-### CPU changes for 65, 70 and 75 MHz
+### CPU changes for 65, 70, 75 and 80 MHz
 
 The CPU's critical paths ran from the branch and D-cache decisions into the frontend's enables and into the D-cache RAMs. These changes in `Platform/hw/srcs/sources_1/imports/` fix this:
 
@@ -175,6 +178,8 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `ALU_top.v`: the ALU uses one carry chain for ADD and SUB (inverted operand and carry-in) and takes the shift amount straight from the operand. Before, SUB negated the operand in a separate carry chain, and the shifter's amount came after that negation.
 - `Exec.v`, `Backend_top.v`: branch and jump targets come from their own adder (pc or rs1, plus the immediate) instead of the ALU output, so the shifter is not on the path to the fetch PC. The target adder and the branch compare read the forwarded operands directly: a branch always finishes in its first EX cycle, when the held-operand mux selects them anyway.
 - `dcache_pro.v`: the cache-input select uses registered flags for the held-miss states, the `fence.i` walk states and RECOMP, like `idle_r`. Each flag always equals its decode of the state.
+- `Frontend_top.v`, `PipelineCtrl.v`, `Backend_top.v`: a branch or jump redirect reaches the fetch unit one cycle later, from registers. In that extra cycle, ID is cleared again, so a wrong-path instruction fetched in the meantime is dropped. This takes the branch compare off the paths into the fetch PC, the instruction queues and the I-cache. A taken branch costs one more cycle.
+- `dcache_pro.v`, `MEM.v`: a load's byte or halfword is extracted from each way's data in parallel, and the way-hit signal picks the result last. Before, the way was chosen first and the extraction came after it.
 
 ### Linker script
 
@@ -185,6 +190,7 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency.
 - **Netlist simulation:** `Platform/hw/sim/netlist.sh` runs the same testbench on Vivado's synthesized netlist. It catches Verilog that simulates and synthesizes differently.
 - **Divider and ALU:** random tests against the RISC-V rules (divider, 40 000 cases with all corner operands) and against the previous ALU (2 million cases).
+- **CPU pipeline:** during development, the whole CPU (with its AXI bridges, a memory model with random latency and a UART model) runs a test program of branches, calls, loads and stores of every width, multiplies and divides. Its register-writeback trace is compared with the trace of the CPU before the timing changes, and its UART output with the same program compiled for the host.
 - **D-cache test:** `Platform/hw/sim/run_dcache.sh [seed]` runs random loads and stores (all byte masks), dirty evictions, `fence.i` write-back walks and invalidates against a reference memory, with random memory latency. By default it also sends a request in the same cycle the previous one completes, which is tighter than the CPU ever does. That exercises the late store write.
 - **Host emulator:** `Platform/sw/host/` runs the firmware's model code on a PC with a C++ model of the NPU.
   - It runs the 5 public cases through both the NPU path and the CPU fallback path.
