@@ -120,7 +120,7 @@ module tb_npu;
     end
 
     // ---------------- command driver ----------------
-    reg [31:0] cmds [0:65535];
+    reg [31:0] cmds [0:262143];
     integer pc, cycles, t0, ncmd, ewf, ewf2, di;
     task issue(input [31:0] f, input [31:0] a, input [31:0] b);
         begin

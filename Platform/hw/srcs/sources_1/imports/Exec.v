@@ -106,6 +106,7 @@ module Exec(
     // ALU
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
+    ,output wire [31:0] target_o   // branch/jump target, see below
     // Branch
     ,output wire        br_taken_o
 
@@ -380,6 +381,17 @@ ALU_top m_ALU(
 );
 assign ALU_done = ALU_start;
 
+// Branch and jump targets. Every B/J instruction runs ALU_ADD on
+// ALU_src1 (pc, or rs1 for jalr) and imm, so this equals ALU_o for them.
+// Taking the target from ALU_o put the shifter and the ALU's result mux on
+// the path from the forwarding compare to the fetch PC.
+//
+// The target and the branch compare (m_Branch below) read the forwarded
+// operands directly instead of through the started/held mux: a branch or
+// jump finishes in its first EX cycle (Br_done = Br_start, and
+// PipelineCtrl's EX_en = EX_done), when started is always 0.
+assign target_o = (ALU_sel1_o ? current_fwd_data1 : pc_o) + imm_o;
+
 // BypassUnit ==================
 wire bypass_done;
 BypassUnit m_BypassUnit(
@@ -396,8 +408,8 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );

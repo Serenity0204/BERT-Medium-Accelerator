@@ -49,8 +49,8 @@ module npu_loader (
     output rready,
 
     output reg [63:0] x_we,
-    output reg [43:0] x_addr,
-    output reg [511:0] x_data,
+    output reg [47:0] x_addr,
+    output reg [31:0] x_data,         // byte b for sub-bank b (the core copies it to the lanes)
     output reg w_sel,
     output reg [63:0] w_we,
     output reg [35:0] w_addr,
@@ -120,11 +120,20 @@ module npu_loader (
     // gather: is row ar_k kept, and are ar_k..ar_k+3 all dropped
     assign mask_addr_b = ar_k[10:4];
     wire g_bit = mask_data_b[ar_k[3:0]];
+    // The end-of-rows compares for a step of 1 and of 4 depend only on ar_k
+    // and m_rows, so they run in parallel with the mask lookup, which then
+    // only picks one. (ar_k + g_step >= m_rows after the lookup put an adder
+    // and a comparator behind the mask RAM read.)
+    wire [12:0] ar_k1 = {1'b0, ar_k} + 13'd1;
+    wire [12:0] ar_k4 = {1'b0, ar_k} + 13'd4;
+    wire end1_eq = ar_k1 == {1'b0, m_rows};
+    wire end1_ge = ar_k1 >= {1'b0, m_rows};
+    wire end4_ge = ar_k4 >= {1'b0, m_rows};
     wire g_quad_clear = ar_k[1:0] == 2'd0 && mask_data_b[4 * ar_k[3:2] +: 4] == 4'd0 &&
-                        {1'b0, ar_k} + 13'd4 <= {1'b0, m_rows};
+                        ar_k4 <= {1'b0, m_rows};
     wire [11:0] g_step = g_quad_clear ? 12'd4 : 12'd1;
     wire g_skip_now = m_gather && phase == PH_ROWS && !g_bit;
-    wire rows_end = g_skip_now ? ar_k + g_step >= m_rows : ar_k + 12'd1 == m_rows;
+    wire rows_end = g_skip_now ? (g_quad_clear ? end4_ge : end1_ge) : end1_eq;
 
     // Descriptor FIFO: {is_bias, row[11:0], word0[10:0], len[8:0], mis[1:0], grp[11:0]} = 47 bits
     reg [46:0] fifo [0:FD-1];
@@ -361,8 +370,8 @@ module npu_loader (
                     for (b = 0; b < 4; b = b + 1) begin
                         if (m_mode == 2'd0) begin
                             x_we[16*b +: 16] <= bok[b] ? (16'd1 << s_row[3:0]) : 16'd0;
-                            x_addr[11*b +: 11] <= s_grp[10:0] + bk[b][12:2];
-                            x_data[128*b +: 128] <= {16{s_rdata[8*bl[b] +: 8]}};
+                            x_addr[12*b +: 12] <= s_grp + {1'b0, bk[b][12:2]};
+                            x_data[8*b +: 8] <= s_rdata[8*bl[b] +: 8];
                         end else begin
                             w_we[16*b +: 16] <= bok[b] ? (16'd1 << s_row[3:0]) : 16'd0;
                             w_addr[9*b +: 9] <= bk[b][10:2];

@@ -67,6 +67,7 @@ namespace
     } wbuf[2];
     int8_t xbuf[128 * 2048];
     int x_rows;
+    int x_K = -1;   // row length the X buffer holds (LOAD_X K, or 4 * words of a forwarding row job)
 
     // k-skip state (CFG 15)
     bool sk_rec, sk_apply;
@@ -100,7 +101,7 @@ namespace
     void lx(uint32_t a, uint32_t b)
     {
         const int rows = (b >> 16) & 0xFF, stride = b & 0xFFFF, K = cfg[0] & 0xFFF;
-        if (rows > 128 || K > 2048 || (rows + 15) / 16 * ((K + 3) / 4) > 2048)
+        if (rows > 128 || K > 2048 || (rows + 15) / 16 * ((K + 3) / 4) > 4096)
         {
             fprintf(stderr, "npu_emu: LX rows=%d K=%d exceeds the X buffer\n", rows, K);
             abort();
@@ -117,6 +118,7 @@ namespace
             for (int r = 0; r < rows; ++r) memcpy(xbuf + r * K, P(a + r * stride), K);
         }
         x_rows = rows;
+        x_K = K;
         g_npu_cycles += static_cast<uint64_t>(rows) * (((sk_apply ? sk_kfull : K) + 3) / 4);
     }
 
@@ -129,6 +131,7 @@ namespace
                       amax = static_cast<int32_t>(cfg[10]);
         const WBuf& wb = wbuf[buf];
         if (T > x_rows) { fprintf(stderr, "npu_emu: RUN T=%d > X rows %d\n", T, x_rows); abort(); }
+        if (K != x_K) { fprintf(stderr, "npu_emu: RUN K=%d but the X buffer holds rows of %d\n", K, x_K); abort(); }
         if (sk_apply)
         {
             if ((wb.w & 3) || (ws & 3)) { fprintf(stderr, "npu_emu: k-skip W must be aligned\n"); abort(); }
@@ -285,6 +288,12 @@ namespace
         const uint32_t o = cfg[11];
         const int as = cfg[12] & 0xFFFF, bs = cfg[12] >> 16, os = cfg[13] & 0xFFFF;
         const int rows = cfg[14] & 0xFF, words = (cfg[14] >> 8) & 0xFF, slot = (cfg[14] >> 16) & 7;
+        const bool fwd = (cfg[14] >> 19) & 1;
+        if (fwd && (job == 2 || rows > 128 || words > 128))
+        {
+            fprintf(stderr, "npu_emu: X forwarding with job %d rows %d words %d\n", job, rows, words);
+            abort();
+        }
         ++g_ops[job];
         static const char* const kOff[4] = {"NPU_EMU_NO_EW", "NPU_EMU_NO_LN", "NPU_EMU_NO_SMX", "NPU_EMU_NO_LN"};
         if (getenv(kOff[job]))
@@ -383,6 +392,13 @@ namespace
                 }
                 g_npu_cycles += 3 * n + 60;
             }
+        }
+        if (fwd)
+        {
+            // the output rows become the X operand of the next RUN (K = 4 * words)
+            for (int r = 0; r < rows; ++r) memcpy(xbuf + r * 4 * words, P(o + r * os), 4 * words);
+            x_rows = rows;
+            x_K = 4 * words;
         }
     }
 } // namespace

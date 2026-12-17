@@ -214,6 +214,26 @@ module dcache_pro(
         else
             idle_r <= (ns == IDLE);
     end
+
+    // The same for the other state groups the cache-input select needs, so
+    // the select is one registered bit per group and the tag RAM address and
+    // compare tag no longer wait for a decode of cs.
+    //   held_r   == cs is WM, WMEND, RM, RMEND or RECOMP (held miss fields)
+    //   walk_r   == cs is CL_SCAN, CL_WM or CL_WMEND     (fence.i walk)
+    //   recomp_r == cs is RECOMP                          (held offset/mask/data)
+    reg held_r, walk_r, recomp_r;
+    always@(posedge clk or negedge rst_n)begin
+        if(!rst_n)begin
+            held_r   <= 1'b0;
+            walk_r   <= 1'b0;
+            recomp_r <= 1'b0;
+        end
+        else begin
+            held_r   <= (ns == WM) || (ns == WMEND) || (ns == RM) || (ns == RMEND) || (ns == RECOMP);
+            walk_r   <= (ns == CL_SCAN) || (ns == CL_WM) || (ns == CL_WMEND);
+            recomp_r <= (ns == RECOMP);
+        end
+    end
     
 	// state transfer //
     always@(*)begin
@@ -342,64 +362,34 @@ module dcache_pro(
 	end
 
     
-	// Define cache input
+	// Define cache input (see idle_r, held_r, walk_r, recomp_r above; any
+	// other state, EXC or CL_DONE, gets zeros as before)
 	always@(*)begin
+		cache_mem_data_i = rm_data;
 		if(idle_r)begin
 			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;
-			cache_ofs_i = word_ofs_i;
-			cache_mask = mask_i;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = cpu_data_i;end
-		else if(cs == WM)begin //RO cache, tag & data
+			cache_idx_i = idx_i;end
+		else if(held_r)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end
-		else if(cs == WMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RM)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
+			cache_idx_i = hold_idx_i;end
+		else if(walk_r)begin
 			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end
-		else if(cs == RECOMP)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = hold_word_ofs;
-			cache_mask = hold_mask;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = hold_data_i;end
+			cache_idx_i = walk_idx;end
 		else begin
 			cache_tag_i = 0;
-			cache_idx_i = 0;
+			cache_idx_i = 0;end
+		if(idle_r)begin
+			cache_ofs_i = word_ofs_i;
+			cache_mask = mask_i;
+			cache_cpu_data_i = cpu_data_i;end
+		else if(recomp_r)begin
+			cache_ofs_i = hold_word_ofs;
+			cache_mask = hold_mask;
+			cache_cpu_data_i = hold_data_i;end
+		else begin
 			cache_ofs_i = 0;
 			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
+			cache_cpu_data_i = 0;end
 	end
 	
 	

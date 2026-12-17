@@ -27,9 +27,8 @@ module MUL_DIV_top (
     // selector at dispatch instead keeps MUL_out -- the DSP's own output
     // register -- readable for as long as the MEM slot holds the multiply.
     //
-    // DIV_out still has to be snapshotted: SRTDivider's stages are clocked
-    // unconditionally (DIV_Reg.v wires every en to 1'b1), so its result is
-    // valid only on the cycle DIV_done is high.
+    // IterDivider registers its result, so DIV_out also stays valid after
+    // DIV_done until the next divide starts.
     reg sel_div;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)             sel_div <= 1'b0;
@@ -53,7 +52,7 @@ module MUL_DIV_top (
         .MUL_done(MUL_done)
     );
 
-    SRTDivider m_SRTDivider(
+    IterDivider m_IterDivider(
         .clk(clk),
         .rst_n(rst_n),
         .start(MUL_DIV_start & is_DIV),

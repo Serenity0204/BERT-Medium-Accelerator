@@ -1,6 +1,8 @@
 // Write DMA. Takes finished output rows (up to 16 INT8 values at any byte
 // address) and writes them to DDR with byte strobes, splitting a row at a 4 KB
 // boundary. Several write bursts may wait for their B response at once.
+// Rows wait in a two-entry queue; the burst engine starts the next row in the
+// cycle its current row finishes, so W beats stream back to back.
 module npu_writer (
     input clk,
     input rst_n,
@@ -38,14 +40,22 @@ module npu_writer (
     reg [2:0] aw_wi;   // first beat of the current burst
     reg [4:0] outstanding;
 
-    wire [1:0] mis = row_addr[1:0];
-    wire [5:0] total = {4'd0, mis} + {1'b0, row_vc} + 6'd3;
-    wire [2:0] nw = total[4:2];
-    wire [10:0] to_page = 11'd1024 - {1'b0, row_addr[11:2]};
-    wire [2:0] first_len = {8'd0, nw} < to_page ? nw : to_page[2:0];
+    // input queue: {vc, addr, data}
+    reg [164:0] q [0:1];
+    reg q_wp, q_rp;
+    reg [1:0] q_n;
+    assign row_ready = q_n != 2'd2;
+    wire q_push = row_valid && row_ready;
+    wire [164:0] head = q[q_rp];
+    wire [127:0] h_data = head[127:0];
+    wire [31:0] h_addr = head[159:128];
+    wire [4:0] h_vc = head[164:160];
 
-    assign row_ready = state == S_IDLE && outstanding < 5'd12;
-    wire take = row_valid && row_ready;
+    wire [1:0] mis = h_addr[1:0];
+    wire [5:0] total = {4'd0, mis} + {1'b0, h_vc} + 6'd3;
+    wire [2:0] nw = total[4:2];
+    wire [10:0] to_page = 11'd1024 - {1'b0, h_addr[11:2]};
+    wire [2:0] first_len = {8'd0, nw} < to_page ? nw : to_page[2:0];
 
     assign awvalid = aw_req;
     assign awaddr = {wa, 2'b00};
@@ -57,8 +67,25 @@ module npu_writer (
     assign bready = 1'b1;
     wire aw_fire = aw_req && awready;
     wire w_fire = wvalid && wready;
+    // the current part's beats and address are out
+    wire part_end = (!aw_req || aw_fire) && (wi == bend || (w_fire && wlast));
+    wire row_end = state == S_BURST && part_end && bend == nwords;
+    wire take = q_n != 2'd0 && (state == S_IDLE || row_end) && outstanding < 5'd16;
 
-    assign idle = state == S_IDLE && outstanding == 0;
+    assign idle = state == S_IDLE && outstanding == 0 && q_n == 2'd0;
+
+    always @(posedge clk) if (q_push) q[q_wp] <= {row_vc, row_addr, row_data};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            q_wp <= 0;
+            q_rp <= 0;
+            q_n <= 0;
+        end else begin
+            if (q_push) q_wp <= ~q_wp;
+            if (take) q_rp <= ~q_rp;
+            q_n <= q_n + {1'b0, q_push} - {1'b0, take};
+        end
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -71,33 +98,31 @@ module npu_writer (
         end else begin
             err_pulse <= bvalid && bresp != 2'b00;
             outstanding <= outstanding + {4'd0, aw_fire} - {4'd0, bvalid};
-            case (state)
-                S_IDLE: if (take) begin
-                    data <= {32'd0, row_data} << (8 * mis);
-                    strb <= ((20'd1 << row_vc) - 20'd1) << mis;
-                    nwords <= nw;
-                    wa <= row_addr[31:2];
-                    wi <= 0;
-                    aw_wi <= 0;
-                    bend <= first_len;
-                    aw_req <= 1;
-                    state <= S_BURST;
-                end
-                S_BURST: begin
-                    if (aw_fire) aw_req <= 0;
-                    if (w_fire) wi <= wi + 3'd1;
-                    if ((!aw_req || aw_fire) && (wi == bend || (w_fire && wlast))) begin
-                        if (bend == nwords) begin
-                            state <= S_IDLE;
-                        end else begin
-                            wa <= wa + {27'd0, bend - aw_wi};
-                            aw_wi <= bend;
-                            bend <= nwords;
-                            aw_req <= 1;
-                        end
+            if (state == S_BURST) begin
+                if (aw_fire) aw_req <= 0;
+                if (w_fire) wi <= wi + 3'd1;
+                if (part_end) begin
+                    if (bend == nwords) begin
+                        state <= S_IDLE;
+                    end else begin
+                        wa <= wa + {27'd0, bend - aw_wi};
+                        aw_wi <= bend;
+                        bend <= nwords;
+                        aw_req <= 1;
                     end
                 end
-            endcase
+            end
+            if (take) begin
+                data <= {32'd0, h_data} << (8 * mis);
+                strb <= ((20'd1 << h_vc) - 20'd1) << mis;
+                nwords <= nw;
+                wa <= h_addr[31:2];
+                wi <= 0;
+                aw_wi <= 0;
+                bend <= first_len;
+                aw_req <= 1;
+                state <= S_BURST;
+            end
         end
     end
 endmodule

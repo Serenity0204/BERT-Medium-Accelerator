@@ -11,7 +11,8 @@
 //   sum (x + xo)(w + wo) = sum x w + xo * sum w + wo * sum x + K * xo * wo
 // with the row sums of x and the column sums of w accumulated alongside.
 // Each finished tile is copied into a shadow bank, so the array starts the next
-// tile while the previous one drains through the requantizer one value per cycle.
+// tile while the previous one drains through the requantizer, two values (two
+// adjacent columns of one row) per cycle.
 module npu_core (
     input clk,
     input rst_n,
@@ -39,8 +40,8 @@ module npu_core (
     output idle,
 
     input [63:0] x_we,
-    input [43:0] x_waddr,
-    input [511:0] x_wdata,
+    input [47:0] x_waddr,
+    input [31:0] x_wdata,       // byte b goes to sub-bank b, in the lanes x_we selects
     input w_sel,
     input [63:0] w_we,
     input [35:0] w_waddr,
@@ -63,20 +64,21 @@ module npu_core (
     input rec_reset,
     output reg rec_we,
     output reg [6:0] rec_blk,
-    output reg [3:0] rec_col
+    output reg [2:0] rec_pair,
+    output reg [1:0] rec_v
 );
     // ---------------- operand buffers ----------------
     // X: bank k%4, word grp + k/4, lane r%16 (16 tokens per group).
-    reg [10:0] xr_addr;
+    reg [11:0] xr_addr;
     reg [8:0] wr_addr;
     wire [127:0] x_rd [0:3];
     wire [127:0] w_rd [0:7];   // index = buf*4 + bank
     genvar gb, gw;
     generate
         for (gb = 0; gb < 4; gb = gb + 1) begin : xbank
-            npu_ram #(.NB(16), .DEPTH(2048), .AW(11)) ram (
-                .clk(clk), .we(x_we[16*gb +: 16]), .waddr(x_waddr[11*gb +: 11]),
-                .wdata(x_wdata[128*gb +: 128]), .re(1'b1), .raddr(xr_addr), .rdata(x_rd[gb])
+            npu_ram #(.NB(16), .DEPTH(4096), .AW(12)) ram (
+                .clk(clk), .we(x_we[16*gb +: 16]), .waddr(x_waddr[12*gb +: 12]),
+                .wdata({16{x_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr), .rdata(x_rd[gb])
             );
         end
         for (gw = 0; gw < 8; gw = gw + 1) begin : wbank
@@ -89,12 +91,33 @@ module npu_core (
     endgenerate
 
     reg [31:0] bias [0:31];    // index = buf*16 + channel
+    // Bias writes are registered here first (timing: the loader's select
+    // fans out to all 32 words). They land one cycle later, long before a RUN
+    // can read them (wready is set after the loader goes idle).
+    reg b_clear, b_we, b_sel, b_csel;
+    reg [3:0] b_idx;
+    reg [31:0] b_data;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            b_clear <= 0;
+            b_we <= 0;
+        end else begin
+            b_clear <= bias_clear;
+            b_we <= bias_we;
+        end
+    end
+    always @(posedge clk) begin
+        b_sel <= bias_sel;
+        b_csel <= clear_sel;
+        b_idx <= bias_idx;
+        b_data <= bias_data;
+    end
     integer bi;
     always @(posedge clk) begin
-        if (bias_clear) begin
-            for (bi = 0; bi < 16; bi = bi + 1) bias[{clear_sel, bi[3:0]}] <= 32'd0;
-        end else if (bias_we) begin
-            bias[{bias_sel, bias_idx}] <= bias_data;
+        if (b_clear) begin
+            for (bi = 0; bi < 16; bi = bi + 1) bias[{b_csel, bi[3:0]}] <= 32'd0;
+        end else if (b_we) begin
+            bias[{b_sel, b_idx}] <= b_data;
         end
     end
 
@@ -102,7 +125,7 @@ module npu_core (
     reg run;
     reg rbuf;
     reg [11:0] k;
-    reg [10:0] xbase;
+    reg [11:0] xbase;
     reg [7:0] rem_t;
     reg [31:0] tile_addr;
     reg [4:0] rvc;
@@ -158,11 +181,11 @@ module npu_core (
                 c1l <= k_last;
                 c1s <= k[1:0];
                 c1b <= rbuf;
-                xr_addr <= xbase + {1'b0, k[11:2]};
+                xr_addr <= xbase + {2'b0, k[11:2]};
                 wr_addr <= k[10:2];
                 if (k_last) begin
                     k <= 0;
-                    xbase <= xbase + {1'b0, k4};
+                    xbase <= xbase + {2'b0, k4};
                     tile_addr <= tile_addr + {12'd0, out_stride, 4'd0};
                     rem_t <= rem_t > 8'd16 ? rem_t - 8'd16 : 8'd0;
                     cap_pending <= 1;
@@ -247,7 +270,7 @@ module npu_core (
     reg signed [19:0] rx_sh [0:15];
     reg signed [19:0] cw_sh [0:15];
     reg [3:0] dr;
-    reg [3:0] dc;
+    reg [2:0] dp;              // column pair: columns 2 dp and 2 dp + 1
     reg [4:0] d_rows;
     reg [31:0] d_addr;
     reg [4:0] d_vc;
@@ -272,24 +295,27 @@ module npu_core (
     reg [3:0] f_count;
     reg [2:0] inflight;
     wire row_start_ok = {1'b0, f_count} + {2'd0, inflight} < FD;
-    wire d_step = drain_busy && (dc != 4'd0 || row_start_ok);
+    wire d_step = drain_busy && (dp != 3'd0 || row_start_ok);
     wire row_push;
 
     // drain pipeline: stage 1 reads the tile, stages 2-3 add the offset terms,
-    // stages 4-8 requantize (q2..q6 of the reference sequence).
+    // stages 4-8 requantize (q2..q6 of the reference sequence). Lane l of a
+    // step handles column 2 dp + l.
     localparam NS = 8;
     reg qv [1:NS];
-    reg [3:0] qc [1:NS];
+    reg [2:0] qp [1:NS];
     reg qe [1:NS];
     reg [31:0] qa [1:NS];
     reg [4:0] qn [1:NS];
     reg [6:0] qb [1:NS];
-    reg signed [31:0] s1, s2, s3;
-    reg signed [19:0] cw1, rx1;
-    reg signed [31:0] pa2, pb2;
-    reg signed [31:0] q2x;
-    reg signed [63:0] q3x, q4x;
-    reg signed [31:0] q5x, q6x;
+    reg signed [31:0] s1 [0:1], s2 [0:1], s3 [0:1];
+    reg signed [19:0] cw1 [0:1];
+    reg signed [19:0] rx1;
+    reg signed [31:0] pa2 [0:1];
+    reg signed [31:0] pb2;
+    reg signed [31:0] q2x [0:1];
+    reg signed [63:0] q3x [0:1], q4x [0:1];
+    reg signed [31:0] q5x [0:1], q6x [0:1];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -299,35 +325,42 @@ module npu_core (
             if (capture) begin
                 drain_busy <= 1;
                 dr <= 0;
-                dc <= 0;
+                dp <= 0;
                 d_rows <= pend_rows;
                 d_addr <= pend_addr;
                 d_vc <= pend_vc;
                 d_blk <= pend_blk;
             end else if (d_step) begin
-                dc <= dc + 4'd1;
-                if (dc == 4'd15) begin
+                dp <= dp + 3'd1;
+                if (dp == 3'd7) begin
                     dr <= dr + 4'd1;
                     d_addr <= d_addr + {16'd0, out_stride};
                     if ({1'b0, dr} == d_rows - 5'd1) drain_busy <= 0;
                 end
             end
-            inflight <= inflight + {2'd0, d_step && dc == 4'd0} - {2'd0, row_push};
+            inflight <= inflight + {2'd0, d_step && dp == 3'd0} - {2'd0, row_push};
         end
     end
 
     wire [5:0] ls = shift > 0 ? shift[5:0] : 6'd0;
     wire [5:0] rs = shift < 0 ? 6'd0 - shift[5:0] : 6'd0;
-    wire signed [63:0] q4n_t = q4x + (q4x >= 0 ? 64'sd1073741824 : -64'sd1073741823);
-    wire signed [63:0] q4n_r = q4n_t + (q4n_t < 0 ? 64'sd2147483647 : 64'sd0);
     wire signed [31:0] q5_mask = (32'sd1 <<< rs) - 32'sd1;
-    wire signed [31:0] q5_rem = q5x & q5_mask;
-    wire signed [31:0] q5_thr = (q5_mask >>> 1) + $signed({31'd0, q5x[31]});
-    wire signed [31:0] q5_shr = q5x >>> rs;
-    wire signed [31:0] q5_res = q5_shr + $signed({31'd0, q5_rem > q5_thr});
-    wire signed [31:0] q6_o = q6x + zp;
-    wire signed [31:0] q6_lo = q6_o < amin ? amin : q6_o;
-    wire signed [31:0] q6_c = q6_lo > amax ? amax : q6_lo;
+    wire signed [63:0] q4n_r [0:1];
+    wire signed [31:0] q5_res [0:1];
+    wire signed [31:0] q6_c [0:1];
+    genvar gq;
+    generate
+        for (gq = 0; gq < 2; gq = gq + 1) begin : rq
+            wire signed [63:0] t = q4x[gq] + (q4x[gq] >= 0 ? 64'sd1073741824 : -64'sd1073741823);
+            assign q4n_r[gq] = t + (t < 0 ? 64'sd2147483647 : 64'sd0);
+            wire signed [31:0] rem = q5x[gq] & q5_mask;
+            wire signed [31:0] thr = (q5_mask >>> 1) + $signed({31'd0, q5x[gq][31]});
+            assign q5_res[gq] = (q5x[gq] >>> rs) + $signed({31'd0, rem > thr});
+            wire signed [31:0] o = q6x[gq] + zp;
+            wire signed [31:0] lo = o < amin ? amin : o;
+            assign q6_c[gq] = lo > amax ? amax : lo;
+        end
+    endgenerate
 
     integer qi;
     always @(posedge clk or negedge rst_n) begin
@@ -335,31 +368,34 @@ module npu_core (
             for (qi = 1; qi <= NS; qi = qi + 1) qv[qi] <= 0;
         end else begin
             qv[1] <= d_step;
-            qc[1] <= dc; qe[1] <= dc == 4'd15; qa[1] <= d_addr; qn[1] <= d_vc; qb[1] <= d_blk;
+            qp[1] <= dp; qe[1] <= dp == 3'd7; qa[1] <= d_addr; qn[1] <= d_vc; qb[1] <= d_blk;
             for (qi = 2; qi <= NS; qi = qi + 1) begin
-                qv[qi] <= qv[qi - 1]; qc[qi] <= qc[qi - 1]; qe[qi] <= qe[qi - 1];
+                qv[qi] <= qv[qi - 1]; qp[qi] <= qp[qi - 1]; qe[qi] <= qe[qi - 1];
                 qa[qi] <= qa[qi - 1]; qn[qi] <= qn[qi - 1]; qb[qi] <= qb[qi - 1];
             end
         end
     end
 
+    integer ql;
     always @(posedge clk) begin
-        // 1: tile value + bias, and the sums its offset terms need
-        s1 <= {{4{shadow[{dr, dc}][27]}}, shadow[{dr, dc}]} + bias_sh[dc];
-        cw1 <= cw_sh[dc];
         rx1 <= rx_sh[dr];
-        // 2: offset products
-        s2 <= s1;
-        pa2 <= cw1 * x_off;
         pb2 <= rx1 * w_off;
-        // 3: accumulator as the reference computes it
-        s3 <= s2 + pa2 + pb2 + kxw;
-        // 4..8: requantize
-        q2x <= s3 <<< ls;
-        q3x <= q2x * mult;
-        q4x <= q3x;
-        q5x <= q4n_r[62:31];
-        q6x <= q5_res;
+        for (ql = 0; ql < 2; ql = ql + 1) begin
+            // 1: tile value + bias, and the sums its offset terms need
+            s1[ql] <= {{4{shadow[{dr, dp, ql[0]}][27]}}, shadow[{dr, dp, ql[0]}]} + bias_sh[{dp, ql[0]}];
+            cw1[ql] <= cw_sh[{dp, ql[0]}];
+            // 2: offset products
+            s2[ql] <= s1[ql];
+            pa2[ql] <= cw1[ql] * x_off;
+            // 3: accumulator as the reference computes it
+            s3[ql] <= s2[ql] + pa2[ql] + pb2 + kxw;
+            // 4..8: requantize
+            q2x[ql] <= s3[ql] <<< ls;
+            q3x[ql] <= q2x[ql] * mult;
+            q4x[ql] <= q3x[ql];
+            q5x[ql] <= q4n_r[ql][62:31];
+            q6x[ql] <= q5_res[ql];
+        end
     end
 
     // ---------------- row assembly + FIFO ----------------
@@ -367,20 +403,24 @@ module npu_core (
     reg [127:0] row_next;
     always @* begin
         row_next = rowbuf;
-        row_next[8*qc[NS] +: 8] = q6_c[7:0];
+        row_next[16*qp[NS] +: 16] = {q6_c[1][7:0], q6_c[0][7:0]};
     end
     always @(posedge clk) if (qv[NS]) rowbuf <= row_next;
     assign row_push = qv[NS] && qe[NS];
+    wire [1:0] rec_set;
+    assign rec_set[0] = {1'b0, qp[NS], 1'b0} < qn[NS] && q6_c[0][7:0] != zp[7:0];
+    assign rec_set[1] = {1'b0, qp[NS], 1'b1} < qn[NS] && q6_c[1][7:0] != zp[7:0];
     // Registered one stage: the k-mask update (a read-modify-write of a
     // distributed RAM) no longer follows the requantize clamp in the same
     // cycle. The mask is read only by a later job, long after this one drains.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) rec_we <= 0;
-        else rec_we <= rec_en && qv[NS] && {1'b0, qc[NS]} < qn[NS] && q6_c[7:0] != zp[7:0];
+        else rec_we <= rec_en && qv[NS] && (rec_set[0] || rec_set[1]);
     end
     always @(posedge clk) begin
         rec_blk <= qb[NS];
-        rec_col <= qc[NS];
+        rec_pair <= qp[NS];
+        rec_v <= rec_set;
     end
 
     reg [164:0] fifo [0:FD-1];

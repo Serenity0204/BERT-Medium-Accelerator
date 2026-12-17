@@ -39,8 +39,11 @@ bool npu_gemm_supported(const NpuGemm& g);
 void npu_cache_clean();
 // Drop cached copies of a region the NPU wrote.
 void npu_cache_invalidate(const void* p, size_t bytes);
+// Write back the D-cache lines of [p, p + bytes) (cbo.clean), keeping them valid.
+void npu_cache_clean_range(const void* p, size_t bytes);
 // Queue the commands of one GEMM. With x_loaded, reuse the X rows already in
-// the NPU (same x, T and K as the previous GEMM).
+// the NPU (same x, T and K as the previous GEMM, or rows a forwarding row job
+// left there: see npu_x_resident).
 void npu_gemm_issue(const NpuGemm& g, bool x_loaded = false);
 // Block until the NPU is idle. Returns false on an AXI error.
 bool npu_wait();
@@ -163,12 +166,20 @@ inline void ew_run_scalar_b(const int8_t* a, int8_t b, int8_t* out, int n)
 // LayerNorm (tables as for npu_row_ln_issue) of out-of-place ADD rows:
 // row r is LN(slot(a[r], b[r])), the elementwise slot computed in the row
 // unit, so the sum is never written to memory.
+// With fwd_x (rows <= 128), the output rows are also written into the GEMM X
+// buffer as rows of K = 4 * words: a GEMM on `out` may then skip its X load
+// (see npu_x_resident).
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot);
+                          int out_stride, int rows, int words, int slot, bool fwd_x = false);
 // Same with A rows gathered: row r of A starts at a + offset[r], the byte
 // offsets (word-aligned, < 16 MiB) written to table kRowAOffset beforehand; rows <= 128.
 bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
-                                 int rows, int words, int slot);
+                                 int rows, int words, int slot, bool fwd_x = false);
+// True when the X buffer holds rows [0, T) of x (row stride x_stride, row
+// length K) from a forwarding row job, so npu_gemm_issue(g, true) may use
+// them. Any GEMM that loads X ends it; so does npu_x_forget().
+bool npu_x_resident(const int8_t* x, int x_stride, int K, int T);
+void npu_x_forget();
 // Row unit (DMA in and out, EW unit as the arithmetic pipeline).
 // Tables: 0 mean thresholds, 1 variance thresholds, 2 inverse LUT (bit 8 =
 // valid), all indexed by int8 value + 128; 3 softmax column class (0..3);

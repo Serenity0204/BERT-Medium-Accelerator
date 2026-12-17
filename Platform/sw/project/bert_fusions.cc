@@ -1141,9 +1141,11 @@ namespace
     // `sum` and the LayerNorm from it.
     TfLiteStatus RunAddLn(TfLiteContext* ctx, const LayerNormData& d, const ArithmeticParams& add, int slot,
                           const int8_t* const* a_rows, const int8_t* a, int a_stride, const int8_t* b,
-                          int8_t* sum, int8_t* output, int rows)
+                          int8_t* sum, int8_t* output, int rows, bool tables_loaded = false)
     {
-        LoadLn(d);
+        if (!tables_loaded) LoadLn(d);
+        // The output rows also go to the NPU's X buffer: the next GEMM on them
+        // skips its X load (npu_x_resident).
         if (a_rows)
         {
             // gathered A rows: offsets from the lowest row address
@@ -1156,16 +1158,17 @@ namespace
                 TF_LITE_ENSURE(ctx, off < (1u << 24) && (off & 3) == 0);
                 npu_row_table(kRowAOffset, r, off);
             }
-            TF_LITE_ENSURE(ctx, npu_row_add_ln_gather_issue(base, b, kWidth, output, kWidth, rows, kWidth / 4, slot));
+            TF_LITE_ENSURE(ctx, npu_row_add_ln_gather_issue(base, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true));
         }
         else
         {
-            TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, slot));
+            TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true));
         }
         const uint32_t flags = npu_wait_flags();
         TF_LITE_ENSURE(ctx, (flags & ~kNpuErrLnInverse) == 0);
         if (flags & kNpuErrLnInverse)
         {
+            npu_x_forget();   // the forwarded rows are wrong; the CPU redoes them
             npu_cache_invalidate(b, static_cast<size_t>(rows) * kWidth);
             for (int r = 0; r < rows; ++r)
             {
@@ -1392,7 +1395,13 @@ namespace
             for (int j = 0; j < rows; ++j) value[j] = L.pre[column_class[j] * 256];
             SoftmaxRow(L.attn, value, rows, g_prob_row);
         }
-        npu_cache_clean();
+        // The first layer writes back the whole D-cache: the CPU operators before
+        // it may have left dirty lines over memory the NPU writes. Between layers
+        // the CPU writes no NPU-visible memory except the softmax row (and the
+        // LayerNorm fallback, which cleans after itself), so a whole-cache walk
+        // there would only cost time (it also invalidates the I-cache).
+        if (L.index == 0) npu_cache_clean();
+        else if (L.degenerate) npu_cache_clean_range(g_prob_row, sizeof(g_prob_row));
         ew_config(6, L.ew_add1);
         ew_config(7, L.ew_add2);
         const FullyConnectedParams* fc = L.fc;
@@ -1400,7 +1409,12 @@ namespace
         if (L.degenerate)
         {
             // V for the kept rows, one P.V row for all heads, one output projection row.
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, kWidth, rows, kWidth, kWidth)));
+            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, kWidth, rows, kWidth, kWidth),
+                                      npu_x_resident(x, kWidth, kWidth, rows)));
+            // The issue returns with the last 16 commands of the V GEMM still
+            // queued. Only GEMMs are queued, so the row unit is idle: load the
+            // LayerNorm tables while they run.
+            LoadLn(L.ln1);
             PHASE(1);
             TF_LITE_ENSURE(ctx, Issue(Gemm(L.bmm2, g_prob_row, 128, v, kWidth, true, nullptr, ctxv, kWidth, 1, rows, kWidth)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, 1, kWidth, kWidth)));
@@ -1408,7 +1422,7 @@ namespace
         }
         else
         {
-            // Softmax tables for the kept columns (the NPU is not using them now).
+            // Softmax table classes of the kept columns.
             int classes = 0;
             int used[kMaxClasses];
             int local[kTokens];
@@ -1423,6 +1437,13 @@ namespace
                 }
                 local[j] = c;
             }
+            PHASE(4);
+            // K and V for the kept rows, Q for the rows this layer outputs. Each
+            // issue returns with the GEMM's last 16 commands still queued; the
+            // softmax and LayerNorm tables are written meanwhile (no row job is
+            // queued, so the row unit is idle).
+            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[1], x, kWidth, W(3), kWidth, false, B(4), k, kWidth, rows, kWidth, kWidth),
+                                      npu_x_resident(x, kWidth, kWidth, rows)));
             for (int j = 0; j < rows; ++j) npu_row_table(kRowClass, j, local[j]);
             for (int c = 0; c < classes; ++c)
                 for (int s = 0; s < 256; ++s)
@@ -1432,10 +1453,8 @@ namespace
                 npu_row_table(kRowExp0, i, static_cast<uint32_t>(L.attn.exp0[i]));
                 npu_row_table(kRowAccum, i, static_cast<uint32_t>(L.attn.accum[i]));
             }
-            PHASE(4);
-            // K and V for the kept rows, Q for the rows this layer outputs.
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[1], x, kWidth, W(3), kWidth, false, B(4), k, kWidth, rows, kWidth, kWidth)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, kWidth, rows, kWidth, kWidth), true));
+            LoadLn(L.ln1);
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[0], x, kWidth, W(1), kWidth, false, B(2), q, kWidth, R, kWidth, kWidth), R == rows));
             PHASE(5);
             for (int h = 0; h < kHeads; ++h)
@@ -1455,16 +1474,17 @@ namespace
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, R, kWidth, kWidth)));
             PHASE(8);
         }
-        // Residual ADD + LayerNorm 1 in one row-unit job (its tables need an idle NPU).
+        // Residual ADD + LayerNorm 1 in one row-unit job (tables loaded above).
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
         PHASE(3);
         TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln1, L.add1, 6, nullptr, attn, L.degenerate ? 0 : kWidth, x, add1,
-                                       ln1, R));
+                                       ln1, R, true));
         PHASE(9);
         // FFN. FFN1 records which of its columns are nonzero in some row; FFN2
         // then reads only those (the others contribute (zp + offset) * w = 0).
         if (L.ffn_skip) npu_kskip_record(true);
-        TF_LITE_ENSURE(ctx, Issue(Gemm(fc[4], ln1, kWidth, W(16), kWidth, false, B(17), ffn1, kFfn, R, kWidth, kFfn)));
+        TF_LITE_ENSURE(ctx, Issue(Gemm(fc[4], ln1, kWidth, W(16), kWidth, false, B(17), ffn1, kFfn, R, kWidth, kFfn),
+                                  npu_x_resident(ln1, kWidth, kWidth, R)));
         int kept = kFfn;
         if (L.ffn_skip)
         {
@@ -1484,11 +1504,13 @@ namespace
         {
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[5], ffn1, kFfn, W(18), w2s, L.f2_kmajor, B(19), ffn2, kWidth, R, kFfn, kWidth)));
         }
+        // LayerNorm 2 tables, while FFN2 runs (no row job is queued).
+        LoadLn(L.ln2);
         PHASE(11);
         // Residual ADD + LayerNorm 2.
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
         PHASE(12);
-        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln2, L.add2, 7, nullptr, ffn2, kWidth, ln1, add2, out, R));
+        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln2, L.add2, 7, nullptr, ffn2, kWidth, ln1, add2, out, R, true));
         PHASE(13);
 #ifdef BERT_PHASE_PROF
         if (L.index == g_layer_count - 1) PhaseReport();

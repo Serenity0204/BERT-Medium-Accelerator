@@ -52,6 +52,7 @@ module npu_row (
     input [7:0] rows,
     input [7:0] words,
     input [2:0] slot_cfg,
+    input fwd,              // also write output rows into the GEMM X buffer
     output busy,
     output reg err_pulse,
 
@@ -87,7 +88,13 @@ module npu_row (
     output [31:0] row_addr,
     output [127:0] row_data,
     output [4:0] row_vc,
-    input row_ready
+    input row_ready,
+
+    // X buffer (fwd): word w of output row r -> X word (r / 16) * words + w, lane r % 16
+    output reg fx_we,
+    output reg [3:0] fx_lane,
+    output reg [11:0] fx_addr,
+    output reg [31:0] fx_data
 );
     localparam SRC_SCALAR = 4'd8;
     localparam SINK_SUM = 4'd8, SINK_WR = 4'd9;
@@ -103,6 +110,8 @@ module npu_row (
     reg [7:0] m_rows, m_words;
     reg [15:0] m_as, m_bs, m_os;
     reg [2:0] m_slot;
+    reg m_fwd;
+    reg [11:0] fx_grp;      // X word of the current row's group
     assign busy = active;
 
     // TFLite fixed-point helpers (same as npu_ew)
@@ -143,18 +152,15 @@ module npu_row (
 
     // softmax tables
     reg [1:0] col_class [0:127];
-    reg [7:0] pre [0:1023];
     // gathered A rows (a_stride = 0xFFFF): row r starts at a_base + a_off[r]
     reg [23:0] a_off [0:127];
-    reg [31:0] exp0 [0:255];
-    reg [31:0] accum [0:255];
     always @(posedge clk) begin
         if (tab_we && tab_sel == 4'd3) col_class[tab_idx[6:0]] <= tab_val[1:0];
-        if (tab_we && tab_sel == 4'd6) pre[tab_idx] <= tab_val[7:0];
-        if (tab_we && tab_sel == 4'd7) exp0[tab_idx[7:0]] <= tab_val;
-        if (tab_we && tab_sel == 4'd8) accum[tab_idx[7:0]] <= tab_val;
         if (tab_we && tab_sel == 4'd9) a_off[tab_idx[6:0]] <= tab_val[23:0];
     end
+    // pre, exp0 and accum are block RAMs with two synchronous read ports, one
+    // per softmax lane. A table write takes port A; tables are written only
+    // while the row unit is idle. Declared after the softmax datapath.
 
     // ---------------- pass engine state ----------------
     reg p_run;
@@ -162,6 +168,12 @@ module npu_row (
     reg [31:0] p_sc_a, p_sc_b;
     reg [2:0] p_slot;
     reg [7:0] p_push, p_pop;
+    // A pass may start pushing once the previous one has pushed all its words
+    // (start_pass with the previous still popping): its sink waits here, and
+    // its word j is pushed only after the previous pass has popped word j.
+    reg pn_valid;
+    reg [3:0] pn_sink;
+    reg p_fill, pn_fill;   // the pass's results also go to offset cache entry oc_fe
     reg signed [17:0] sum2;
 
     // writer packing
@@ -183,10 +195,33 @@ module npu_row (
     reg signed [17:0] xsum [0:1];
     reg [1:0] mis [0:1];
 
+    wire sink_we;
+
+    // ---------------- LayerNorm offset cache ----------------
+    // The offset row beta - mean * gain depends only on (inv, mean). Sixteen
+    // entries of 128 words, filled by the pass that computes the offset and
+    // replaced in order; valid for one job (the tables change between jobs).
+    // On a hit the entry is copied into tmp1 while the gain and x * gain passes
+    // run, which skips the two offset passes.
+    (* ram_style = "block" *) reg [31:0] oc_mem [0:2047];
+    reg [15:0] oc_tag [0:15];
+    reg [15:0] oc_val;
+    reg [3:0] oc_ptr, oc_fe;
+    wire oc_we = sink_we && p_fill;
+    always @(posedge clk) if (oc_we) oc_mem[{oc_fe, p_pop[6:0]}] <= ew_result;
+    reg cp_active, cp_v;
+    reg [3:0] cp_e;
+    reg [7:0] cp_rd;
+    reg [6:0] cp_wa;
+    reg [3:0] cp_dst;
+    reg [31:0] oc_q;
+    always @(posedge clk) oc_q <= oc_mem[{cp_e, cp_rd[6:0]}];
+
     // ---------------- buffers ----------------
     wire [31:0] rd [0:7];
-    wire sink_we;
+    wire [31:0] rd1 [0:1];  // A buffers, second port: the softmax reads two bytes per cycle
     wire [6:0] smx_raddr;   // softmax pass 1 reads bytes through this word address
+    wire [6:0] smx_raddr1;
     wire [6:0] buf_raddr = m_smx ? smx_raddr : p_push[6:0];
     genvar gk;
     generate
@@ -199,20 +234,29 @@ module npu_row (
                     mem[p_pop[6:0]] <= ew_result;
                 else if (tab_we && tab_sel == gk && (gk == 4 || gk == 5) && !active)
                     mem[tab_idx[6:0]] <= tab_val;
+                else if ((gk == 2 || gk == 7) && cp_v && cp_dst == gk)
+                    mem[cp_wa] <= oc_q;
             end
             assign rd[gk] = mem[buf_raddr];
+            if (gk < 2) begin : second
+                assign rd1[gk] = mem[smx_raddr1];
+            end
         end
     endgenerate
 
     // ---------------- pass engine ----------------
-    wire sink_ok = p_sink != SINK_WR || !pack_valid;
-    assign ew_push = p_run && p_push != m_words && ew_can_push;
+    // the writer takes a full pack in the cycle a pop refills it
+    wire sink_ok = p_sink != SINK_WR || !pack_valid || row_ready;
+    assign ew_push = p_run && p_push != m_words && ew_can_push && (!pn_valid || p_push < p_pop);
     assign ew_slot = p_slot;
     assign ew_a = p_src_a == SRC_SCALAR ? p_sc_a : rd[p_src_a[2:0]];
     assign ew_b = p_src_b == SRC_SCALAR ? p_sc_b : rd[p_src_b[2:0]];
     assign ew_pop = p_run && ew_has && p_pop != m_words && sink_ok;
     assign sink_we = ew_pop && p_sink < 4'd8;
-    wire pass_done = p_run && p_pop == m_words && !(p_sink == SINK_WR && pack_valid);
+    wire pass_done = p_run && p_pop == m_words && p_push == m_words && !pn_valid &&
+                     !(p_sink == SINK_WR && pack_valid);
+    // all words pushed: the next pass of the row may start (its reads wait as above)
+    wire pass_go = p_run && p_push == m_words && !pn_valid;
 
     assign row_valid = pack_valid;
     assign row_addr = pack_addr;
@@ -223,7 +267,7 @@ module npu_row (
     localparam S_IDLE = 5'd0, S_WAIT = 5'd1, S_MEAN = 5'd2, S_P1 = 5'd3, S_VAR = 5'd4,
                S_P2 = 5'd5, S_P3 = 5'd6, S_P4 = 5'd7, S_P5 = 5'd8, S_P6 = 5'd9,
                S_EW = 5'd10, S_NEXT = 5'd11, S_INV = 5'd12, S_X1 = 5'd13, S_X2 = 5'd14,
-               S_X3 = 5'd15, S_XR = 5'd16, S_XM = 5'd17, S_ADD = 5'd18;
+               S_X3 = 5'd15, S_XR = 5'd16, S_XM = 5'd17, S_ADD = 5'd18, S_OC = 5'd19;
     reg [4:0] st;
     reg [7:0] pr_row;
     wire s = pr_row[0];
@@ -232,7 +276,7 @@ module npu_row (
     // gain (buffer 6) and offset (tmp1) of the previous row of this job: a row
     // with the same variance index reuses the gain, with the same mean too the offset
     reg prev_ok;
-    reg [7:0] prev_var, prev_mean;
+    reg [7:0] prev_inv, prev_mean;
     reg skip;
     reg [2:0] bitn;
     reg srch;   // binary search running
@@ -240,6 +284,23 @@ module npu_row (
     wire signed [17:0] thr = st == S_MEAN ? mean_thr[cand] : var_thr[cand];
     wire signed [17:0] key = st == S_MEAN ? xsum[s] : sum2;
     wire [8:0] inv_e = inv_lut[lo];   // tables are indexed by value + 128
+    // lookup in S_INV, used in S_OC (tags are unique: an entry is added only on a miss)
+    wire [15:0] oc_key = {inv_e[7:0], mean};
+    reg oc_hit_c;
+    reg [3:0] oc_hit_ec;
+    integer oi;
+    always @* begin
+        oc_hit_c = 1'b0;
+        oc_hit_ec = 4'd0;
+        for (oi = 0; oi < 16; oi = oi + 1)
+            if (oc_val[oi] && oc_tag[oi] == oc_key) begin
+                oc_hit_c = 1'b1;
+                oc_hit_ec = oi[3:0];
+            end
+    end
+    reg r_hit, r_gain_ok, r_same, oc_use;
+    reg [3:0] r_hit_e;
+    reg [7:0] r_inv;
     // LN temporaries: 2 and 3, or 7 and this row's B buffer in an ADD+LN job
     wire [3:0] tmp1 = m_fuse ? 4'd7 : 4'd2;
     wire [3:0] tmp2 = m_fuse ? {3'd1, s} : 4'd3;
@@ -260,25 +321,51 @@ module npu_row (
     reg [7:0] cseen;
     reg [2:0] xm_c;                // class being looked up (4 = done)
     reg xm_pend;
+    // The sum and output passes take two columns per cycle: lane 0 column
+    // x_i (even there), lane 1 column x_i + 1. The max pass takes one.
     wire [8:0] x_byte = {1'b0, x_i} + {7'd0, mis[s]};
+    wire [8:0] x_byte1 = x_byte + 9'd1;
     assign smx_raddr = x_byte[8:2];
+    assign smx_raddr1 = x_byte1[8:2];
     wire [31:0] x_word = rd[{2'b00, s}];
+    wire [31:0] x_word1 = rd1[s];
     wire [7:0] x_b = x_word[8 * x_byte[1:0] +: 8];
+    wire [7:0] x_b1 = x_word1[8 * x_byte1[1:0] +: 8];
+    wire x_more = {1'b0, x_i} < {1'b0, m_words};           // lane 0 in range
+    wire x_more1 = {1'b0, x_i} + 9'd1 < {1'b0, m_words};   // lane 1 in range
 
-    reg [7:0] vbuf [0:127];
-    wire signed [7:0] v_rd = vbuf[x_i[6:0]];
+    // v per column: even columns in vbuf0, odd in vbuf1
+    reg [7:0] vbuf0 [0:63];
+    reg [7:0] vbuf1 [0:63];
+    wire signed [7:0] v_rd = vbuf0[x_i[6:1]];
+    wire signed [7:0] v_rd1 = vbuf1[x_i[6:1]];
     wire [8:0] d9 = {x_max[7], x_max} - {v_rd[7], v_rd};
     wire [7:0] d = d9[7:0];
+    wire [8:0] d9_1 = {x_max[7], x_max} - {v_rd1[7], v_rd1};
+    wire [7:0] d1 = d9_1[7:0];
 
     // pass 1 stage 2, pass 2 stage 2
-    reg p1v;
-    reg [7:0] p1_byte;
-    reg [1:0] p1_cls;
+    reg p1v, p1v1;
     reg [6:0] p1_i;
-    wire signed [7:0] p1_val = pre[{p1_cls, p1_byte ^ 8'h80}];
+    // pre[class][byte], looked up from the issue stage: lane 0 takes the class
+    // maximum in the max-lookup state
+    wire [1:0] pa_cls = st == S_XM ? xm_c[1:0] : col_class[x_i[6:0]];
+    wire [7:0] pa_byte = st == S_XM ? cmax[{s, xm_c[1:0]}] : x_b;
+    wire pre_we = tab_we && tab_sel == 4'd6;
+    wire [9:0] pre_a = pre_we ? tab_idx : {pa_cls, pa_byte ^ 8'h80};
+    wire [9:0] pre_b = {col_class[x_i[6:0] + 7'd1], x_b1 ^ 8'h80};
+    (* ram_style = "block" *) reg [7:0] pre [0:1023];
+    reg signed [7:0] p1_val, p1_val1;
+    always @(posedge clk) begin
+        if (pre_we) pre[pre_a] <= tab_val[7:0];
+        p1_val <= pre[pre_a];
+    end
+    always @(posedge clk) p1_val1 <= pre[pre_b];
     // max - v straight from the lookup (one-pass sum in the monotone mode)
     wire [8:0] d9b = {x_max[7], x_max} - {p1_val[7], p1_val};
     wire [7:0] db = d9b[7:0];
+    wire [8:0] d9b1 = {x_max[7], x_max} - {p1_val1[7], p1_val1};
+    wire [7:0] db1 = d9b1[7:0];
 
     // load-time class maxima: byte lane j of a loaded word is column 4 * addr + j - mis
     wire [1:0] lt_buf = ld_target[0];
@@ -325,24 +412,49 @@ module npu_row (
                                 (lq_ok[2] && lq_cls[2] == gj) || (lq_ok[3] && lq_cls[3] == gj);
         end
     endgenerate
-    reg p2v;
-    reg [31:0] p2_acc;
+    reg p2v, p2v1;
+    reg [31:0] p2_acc, p2_acc1;
+    wire acc_we = tab_we && tab_sel == 4'd8;
+    wire [7:0] acc_a = acc_we ? tab_idx[7:0] : st == S_X2 && m_mono ? db : d;
+    wire [7:0] acc_b = st == S_X2 && m_mono ? db1 : d1;
+    (* ram_style = "block" *) reg [31:0] accum [0:255];
+    always @(posedge clk) begin
+        if (acc_we) accum[acc_a] <= tab_val;
+        p2_acc <= accum[acc_a];
+    end
+    always @(posedge clk) p2_acc1 <= accum[acc_b];
+    // exp0[max - v] for pass 3; m_b/m_b1 take it a cycle later
+    wire e0_we = tab_we && tab_sel == 4'd7;
+    wire [7:0] e0_a = e0_we ? tab_idx[7:0] : d;
+    (* ram_style = "block" *) reg [31:0] exp0 [0:255];
+    reg [31:0] e0_q, e0_q1;
+    always @(posedge clk) begin
+        if (e0_we) exp0[e0_a] <= tab_val;
+        e0_q <= exp0[e0_a];
+    end
+    always @(posedge clk) e0_q1 <= exp0[d1];
 
-    // shared multiplier (reciprocal and pass 3)
-    reg signed [31:0] m_a, m_b;
-    reg signed [63:0] m_p0, m_p1;
+    // shared multiplier (reciprocal and pass 3 lane 0), pass 3 lane 1 multiplier
+    reg signed [31:0] m_a, m_b, m_b1;
+    reg m_x3;
+    reg signed [63:0] m_p0, m_p1, m1_p0, m1_p1;
     always @(posedge clk) begin
         m_p0 <= m_a * m_b;
         m_p1 <= m_p0;
+        m1_p0 <= m_a * m_b1;
+        m1_p1 <= m1_p0;
     end
     wire signed [31:0] m_res = srdhm_finish(m_p1);
+    wire signed [31:0] m_res1 = srdhm_finish(m1_p1);
 
-    // pass 3 pipeline: 1 operands, 2 product, 3 product, 4 srdhm, 5 rdbp
-    reg [5:1] q_v;
-    reg [6:0] q_i1, q_i2, q_i3, q_i4, q_i5;
-    reg signed [31:0] q4r, q5r;
+    // pass 3 pipeline: 1 lookup, 2 operands, 3 product, 4 product, 5 srdhm, 6 rdbp
+    reg [6:1] q_v, q_w;            // lane 0, lane 1 valid
+    reg [6:0] q_i1, q_i2, q_i3, q_i4, q_i5, q_i6;
+    reg signed [31:0] q4r, q5r, q4r1, q5r1;
     wire signed [31:0] q_out = q5r - 32'sd128;
     wire [7:0] q_byte = q_out < -32'sd128 ? 8'h80 : q_out > 32'sd127 ? 8'h7F : q_out[7:0];
+    wire signed [31:0] q_out1 = q5r1 - 32'sd128;
+    wire [7:0] q_byte1 = q_out1 < -32'sd128 ? 8'h80 : q_out1 > 32'sd127 ? 8'h7F : q_out1[7:0];
     reg [127:0] obuf [0:7];
 
     // reciprocal FSM
@@ -370,10 +482,7 @@ module npu_row (
     wire [31:0] sum_norm = x_sum << sum_clz;
 
     always @(posedge clk) begin
-        p1_byte <= st == S_XM ? cmax[{s, xm_c[1:0]}] : x_b;
-        p1_cls <= st == S_XM ? xm_c[1:0] : col_class[x_i[6:0]];
         p1_i <= x_i[6:0];
-        p2_acc <= accum[st == S_X2 && m_mono ? db : d];
         if (lq_we) begin
             cmax[{lq_buf, 2'd0}] <= smax(cmax[{lq_buf, 2'd0}], lt_m[0]);
             cmax[{lq_buf, 2'd1}] <= smax(cmax[{lq_buf, 2'd1}], lt_m[1]);
@@ -391,14 +500,20 @@ module npu_row (
         q_i3 <= q_i2;
         q_i4 <= q_i3;
         q_i5 <= q_i4;
+        q_i6 <= q_i5;
         q4r <= m_res;
         q5r <= rdbp(q4r, x_exp[4:0]);
-        if (p1v) vbuf[p1_i] <= p1_val;
-        if (q_v[5]) obuf[q_i5[6:4]][8 * q_i5[3:0] +: 8] <= q_byte;
+        q4r1 <= m_res1;
+        q5r1 <= rdbp(q4r1, x_exp[4:0]);
+        // lane 0 writes column p1_i (odd only in the one-wide max pass), lane 1 column p1_i + 1
+        if (p1v && !p1_i[0]) vbuf0[p1_i[6:1]] <= p1_val;
+        if (p1v1 || (p1v && p1_i[0])) vbuf1[p1_i[6:1]] <= p1v1 ? p1_val1 : p1_val;
+        if (q_v[6]) obuf[q_i6[6:4]][8 * q_i6[3:0] +: 8] <= q_byte;
+        if (q_w[6]) obuf[q_i6[6:4]][8 * (q_i6[3:0] + 4'd1) +: 8] <= q_byte1;
     end
 
     task start_pass(input [3:0] sa, input [31:0] ca, input [3:0] sb, input [31:0] cb,
-                    input [2:0] sl, input [3:0] sk);
+                    input [2:0] sl, input [3:0] sk, input fl);
         begin
             p_run <= 1;
             p_src_a <= sa;
@@ -406,10 +521,17 @@ module npu_row (
             p_src_b <= sb;
             p_sc_b <= cb;
             p_slot <= sl;
-            p_sink <= sk;
             p_push <= 0;
-            p_pop <= 0;
-            pack_n <= 0;
+            if (p_run && p_pop != m_words) begin
+                pn_valid <= 1;
+                pn_sink <= sk;
+                pn_fill <= fl;
+            end else begin
+                p_sink <= sk;
+                p_fill <= fl;
+                p_pop <= 0;
+                pack_n <= 0;
+            end
         end
     endtask
 
@@ -418,6 +540,10 @@ module npu_row (
             active <= 0;
             st <= S_IDLE;
             p_run <= 0;
+            pn_valid <= 0;
+            p_fill <= 0;
+            cp_active <= 0;
+            cp_v <= 0;
             pack_valid <= 0;
             ld_start <= 0;
             ld_wait <= 0;
@@ -429,14 +555,20 @@ module npu_row (
             err_pulse <= 0;
             srch <= 0;
             p1v <= 0;
+            p1v1 <= 0;
             p2v <= 0;
+            p2v1 <= 0;
             q_v <= 0;
+            q_w <= 0;
+            m_x3 <= 0;
             r_wait <= 0;
             fl_active <= 0;
             xm_pend <= 0;
+            fx_we <= 0;
         end else begin
             ld_start <= 0;
             err_pulse <= 0;
+            fx_we <= ew_pop && p_sink == SINK_WR && m_fwd;
             ld_prev <= ld_busy;
             lq_we <= lt_we;
 
@@ -449,6 +581,8 @@ module npu_row (
                 m_bs <= b_stride;
                 m_os <= o_stride;
                 m_slot <= slot_cfg;
+                m_fwd <= fwd;
+                fx_grp <= 0;
                 a_row <= a_base;
                 b_row <= b_base;
                 o_row <= o_base;
@@ -456,6 +590,8 @@ module npu_row (
                 ld_b <= 0;
                 pr_row <= 0;
                 prev_ok <= 0;
+                oc_val <= 0;
+                oc_ptr <= 0;
                 skip <= 0;
                 fl_active <= 0;
                 rdy_a <= 0;
@@ -495,8 +631,11 @@ module npu_row (
             if (ld_start && ld_target[2:1] == 2'b00) cseen[{ld_target[0], 2'd0} +: 4] <= 4'd0;
             else if (lq_we) cseen[{lq_buf, 2'd0} +: 4] <= cseen[{lq_buf, 2'd0} +: 4] | lt_any;
 
+            // the writer takes the pack (a refill below may set it again)
+            if (pack_valid && row_ready) pack_valid <= 0;
+
             // ---- softmax output flush (overlaps the next row's max and sum) ----
-            if (fl_active && !pack_valid) begin
+            if (fl_active && (!pack_valid || row_ready)) begin
                 if ({fl_j, 4'd0} < m_words) begin
                     pack <= obuf[fl_j[2:0]];
                     pack_vc <= fl_rem >= 8'd16 ? 5'd16 : fl_rem[4:0];
@@ -518,6 +657,11 @@ module npu_row (
                 // ADD+LN: the row sum for the mean is taken from the ADD pass
                 if (m_fuse && p_sink[3:1] == 3'd0) xsum[p_sink[0]] <= xsum[p_sink[0]] + bytesum(ew_result);
                 if (p_sink == SINK_SUM) sum2 <= sum2 + bytesum(ew_result);
+                if (p_sink == SINK_WR && m_fwd) begin
+                    fx_lane <= pr_row[3:0];
+                    fx_addr <= fx_grp + {5'd0, p_pop[6:0]};
+                    fx_data <= ew_result;
+                end
                 if (p_sink == SINK_WR) begin
                     pack[32 * pack_n +: 32] <= ew_result;
                     if (pack_n == 2'd3 || p_pop == m_words - 8'd1) begin
@@ -530,8 +674,30 @@ module npu_row (
                     end
                 end
             end
-            if (pack_valid && row_ready) pack_valid <= 0;
+            // a queued pass takes over the pop side once the previous one is popped
+            if (pn_valid && p_pop == m_words) begin
+                p_sink <= pn_sink;
+                p_fill <= pn_fill;
+                p_pop <= 0;
+                pack_n <= 0;
+                pn_valid <= 0;
+            end
             if (pass_done) p_run <= 0;
+
+            // pass 3 operands: exp0 lookups issued last cycle
+            m_x3 <= st == S_X3 && x_more;
+            if (m_x3) begin
+                m_b <= e0_q;
+                m_b1 <= e0_q1;
+            end
+
+            // ---- offset cache copy ----
+            cp_v <= cp_active && cp_rd != m_words;
+            cp_wa <= cp_rd[6:0];
+            if (cp_active) begin
+                if (cp_rd != m_words) cp_rd <= cp_rd + 8'd1;
+                else if (!cp_v) cp_active <= 0;
+            end
 
             // ---- row sequencer ----
             case (st)
@@ -545,7 +711,7 @@ module npu_row (
                         // sum = slot(A, B) into the A buffer, in place
                         st <= S_ADD;
                         xsum[s] <= 0;
-                        start_pass({3'd0, s}, 0, {3'd1, s}, 0, m_slot, {3'd0, s});
+                        start_pass({3'd0, s}, 0, {3'd1, s}, 0, m_slot, {3'd0, s}, 1'b0);
                     end else if (m_smx) begin
                         st <= S_X1;
                         x_i <= 0;
@@ -557,7 +723,7 @@ module npu_row (
                         srch <= 1;
                     end else begin
                         st <= S_EW;
-                        start_pass({3'd0, s}, 0, {3'd1, s}, 0, m_slot, SINK_WR);
+                        start_pass({3'd0, s}, 0, {3'd1, s}, 0, m_slot, SINK_WR, 1'b0);
                     end
                 end
                 S_ADD: if (pass_done) begin
@@ -573,7 +739,7 @@ module npu_row (
                         mean <= (key >= thr ? cand : lo) ^ 8'h80;
                         sum2 <= 0;
                         start_pass({3'd0, s}, 0, SRC_SCALAR,
-                                   {4{(key >= thr ? cand : lo) ^ 8'h80}}, 3'd0, SINK_SUM);
+                                   {4{(key >= thr ? cand : lo) ^ 8'h80}}, 3'd0, SINK_SUM, 1'b0);
                     end else bitn <= bitn - 3'd1;
                 end
                 S_P1: if (pass_done) begin
@@ -588,45 +754,82 @@ module npu_row (
                 end
                 S_INV: begin
                     if (!inv_e[8]) err_pulse <= 1;
+                    // buffer 6 holds the gain of prev_inv, tmp1 the offset of (prev_inv, prev_mean)
+                    r_inv <= inv_e[7:0];
+                    r_gain_ok <= prev_ok && inv_e[7:0] == prev_inv;
+                    r_same <= prev_ok && inv_e[7:0] == prev_inv && mean == prev_mean;
+                    r_hit <= oc_hit_c;
+                    r_hit_e <= oc_hit_ec;
                     prev_ok <= 1;
-                    prev_var <= lo;
+                    prev_inv <= inv_e[7:0];
                     prev_mean <= mean;
-                    if (prev_ok && lo == prev_var) begin
+                    st <= S_OC;
+                end
+                S_OC: begin
 `ifdef NPU_ROW_TRACE
-                        $display("row %0d: reuse gain%s", pr_row, mean == prev_mean ? " and offset" : "");
+                    $display("row %0d: gain %s, offset %s", pr_row, r_gain_ok ? "kept" : "computed",
+                             r_same ? "kept" : r_hit ? "cached" : "computed");
 `endif
+                    if (r_same) begin
+                        oc_use <= 0;
                         skip <= 1;
-                        st <= mean == prev_mean ? S_P4 : S_P2;
+                        st <= S_P4;
                     end else begin
-                        start_pass(SRC_SCALAR, {4{inv_e[7:0]}}, 4'd4, 0, 3'd1, 4'd6);
-                        st <= S_P2;
+                        if (r_hit) begin
+                            // copy the cached offset into tmp1 (done before P6 starts)
+                            cp_active <= 1;
+                            cp_e <= r_hit_e;
+                            cp_rd <= 0;
+                            cp_dst <= tmp1;
+                            oc_use <= 1;
+                        end else begin
+                            oc_tag[oc_ptr] <= {r_inv, mean};
+                            oc_val[oc_ptr] <= 1'b1;
+                            oc_fe <= oc_ptr;
+                            oc_ptr <= oc_ptr + 4'd1;
+                            oc_use <= 0;
+                        end
+                        if (r_gain_ok) begin
+                            skip <= 1;
+                            st <= r_hit ? S_P4 : S_P2;
+                        end else begin
+                            start_pass(SRC_SCALAR, {4{r_inv}}, 4'd4, 0, 3'd1, 4'd6, 1'b0);
+                            st <= S_P2;
+                        end
                     end
                 end
-                S_P2: if (pass_done || skip) begin
+                // P2..P6 each start once the previous pass has pushed all its words
+                S_P2: if (pass_go || skip) begin
                     skip <= 0;
-                    start_pass(SRC_SCALAR, {4{mean}}, 4'd6, 0, 3'd2, tmp1);
-                    st <= S_P3;
+                    if (oc_use) begin
+                        start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2, 1'b0);
+                        st <= S_P5;
+                    end else begin
+                        start_pass(SRC_SCALAR, {4{mean}}, 4'd6, 0, 3'd2, tmp1, 1'b0);
+                        st <= S_P3;
+                    end
                 end
-                S_P3: if (pass_done) begin
-                    start_pass(4'd5, 0, tmp1, 0, 3'd3, tmp1);
+                S_P3: if (pass_go) begin
+                    start_pass(4'd5, 0, tmp1, 0, 3'd3, tmp1, 1'b1);
                     st <= S_P4;
                 end
-                S_P4: if (pass_done || skip) begin
+                S_P4: if (pass_go || skip) begin
                     skip <= 0;
-                    start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2);
+                    start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2, 1'b0);
                     st <= S_P5;
                 end
-                S_P5: if (pass_done) begin
-                    start_pass(tmp2, 0, tmp1, 0, 3'd5, SINK_WR);
+                S_P5: if (pass_go && !cp_active) begin
+                    start_pass(tmp2, 0, tmp1, 0, 3'd5, SINK_WR, 1'b0);
                     st <= S_P6;
                 end
                 S_P6: if (pass_done) st <= S_NEXT;
                 S_EW: if (pass_done) st <= S_NEXT;
                 S_X1: begin
-                    p1v <= x_i != m_words;
-                    if (x_i != m_words) x_i <= x_i + 8'd1;
+                    p1v <= x_more;
+                    p1v1 <= 1'b0;
+                    if (x_more) x_i <= x_i + 8'd1;
                     if (p1v && p1_val > x_max) x_max <= p1_val;
-                    if (x_i == m_words && !p1v) begin
+                    if (!x_more && !p1v) begin
                         st <= S_X2;
                         x_i <= 0;
                         x_sum <= 0;
@@ -646,24 +849,30 @@ module npu_row (
                 end
                 S_X2: if (m_mono) begin
                     // v by lookup (kept for the output pass), sum of accum[max - v]
-                    p1v <= x_i != m_words;
-                    if (x_i != m_words) x_i <= x_i + 8'd1;
+                    p1v <= x_more;
+                    p1v1 <= x_more1;
+                    if (x_more) x_i <= x_i + 8'd2;
                     p2v <= p1v;
-                    if (p2v) x_sum <= x_sum + p2_acc;
-                    if (x_i == m_words && !p1v && !p2v) begin
+                    p2v1 <= p1v1;
+                    if (p2v) x_sum <= x_sum + p2_acc + (p2v1 ? p2_acc1 : 32'd0);
+                    if (!x_more && !p1v && !p2v) begin
                         st <= S_XR;
                         r_st <= 0;
                     end
                 end else begin
-                    p2v <= x_i != m_words;
-                    if (x_i != m_words) x_i <= x_i + 8'd1;
-                    if (p2v) x_sum <= x_sum + p2_acc;
-                    if (x_i == m_words && !p2v) begin
+                    p2v <= x_more;
+                    p2v1 <= x_more1;
+                    if (x_more) x_i <= x_i + 8'd2;
+                    if (p2v) x_sum <= x_sum + p2_acc + (p2v1 ? p2_acc1 : 32'd0);
+                    if (!x_more && !p2v) begin
                         st <= S_XR;
                         r_st <= 0;
                     end
                 end
                 S_XR: begin
+                    // A product is in m_p1 two cycles after m_a/m_b; q4r holds
+                    // srdhm_finish of it one cycle later, when r_wait reaches 0.
+                    // Reading q4r keeps the 64-bit rounding out of the r_x path.
                     if (r_wait != 0) r_wait <= r_wait - 3'd1;
                     case (r_st)
                         3'd0: begin
@@ -677,7 +886,7 @@ module npu_row (
                             r_st <= 3'd1;
                         end
                         3'd1: if (r_wait == 0) begin
-                            r_x <= 32'sd1515870810 + m_res;
+                            r_x <= 32'sd1515870810 + q4r;
                             r_k <= 0;
                             r_st <= 3'd2;
                         end
@@ -689,12 +898,12 @@ module npu_row (
                         end
                         3'd3: if (r_wait == 0) begin
                             m_a <= r_x;
-                            m_b <= 32'sd536870912 - m_res;
+                            m_b <= 32'sd536870912 - q4r;
                             r_wait <= 3'd3;
                             r_st <= 3'd4;
                         end
                         3'd4: if (r_wait == 0) begin
-                            r_x <= r_x + sat_shl(m_res, 2'd2);
+                            r_x <= r_x + sat_shl(q4r, 2'd2);
                             r_k <= r_k + 2'd1;
                             r_st <= r_k == 2'd2 ? 3'd5 : 3'd2;
                         end
@@ -706,13 +915,13 @@ module npu_row (
                     endcase
                 end
                 S_X3: begin
-                    q_v <= {q_v[4:1], x_i != m_words};
-                    if (x_i != m_words) begin
-                        x_i <= x_i + 8'd1;
+                    q_v <= {q_v[5:1], x_more};
+                    q_w <= {q_w[5:1], x_more1};
+                    if (x_more) begin
+                        x_i <= x_i + 8'd2;
                         m_a <= x_scale;
-                        m_b <= exp0[d];
                     end
-                    if (x_i == m_words && q_v == 5'd0) begin
+                    if (!x_more && q_v == 6'd0) begin
                         fl_active <= 1;
                         fl_j <= 0;
                         fl_addr <= o_row;
@@ -726,6 +935,7 @@ module npu_row (
                     inuse[s] <= 0;
                     o_row <= o_row + {16'd0, m_os};
                     pr_row <= pr_row + 8'd1;
+                    if (pr_row[3:0] == 4'd15) fx_grp <= fx_grp + {4'd0, m_words};
                     if (pr_row + 8'd1 == m_rows) begin
                         st <= S_IDLE;
                         active <= 0;

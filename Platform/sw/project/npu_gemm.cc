@@ -8,7 +8,7 @@
 namespace
 {
     constexpr uintptr_t kCacheLine = 32;
-    constexpr int kXWordsPerBank = 2048;   // X buffer: groups of 16 tokens * ceil(K / 4) <= 2048
+    constexpr int kXWordsPerBank = 4096;   // X buffer: groups of 16 tokens * ceil(K / 4) <= 4096
     constexpr int kMaxChunk = 128;         // tokens per X load
 
     enum CfgReg : uint32_t
@@ -99,6 +99,15 @@ void npu_cache_invalidate(const void* p, size_t bytes)
         cbo_invalidate(reinterpret_cast<const void*>(line));
 }
 
+void npu_cache_clean_range(const void* p, size_t bytes)
+{
+    if (!bytes) return;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(p) & ~(kCacheLine - 1);
+    const uintptr_t last = (reinterpret_cast<uintptr_t>(p) + bytes - 1) & ~(kCacheLine - 1);
+    for (uintptr_t line = first; line <= last; line += kCacheLine)
+        cbo_clean(reinterpret_cast<const void*>(line));
+}
+
 void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
 {
     const int chunk = chunk_tokens(g.K);
@@ -118,7 +127,10 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
         cfg(kCfgActMin, g.act_min);
         cfg(kCfgActMax, g.act_max);
         if (!x_loaded || g.T > chunk)
+        {
             npu_op<0x10>(addr(g.x + t0 * g.x_stride), (tokens << 16) | g.x_stride);
+            npu_x_forget();
+        }
 
         const uint32_t out = addr(g.out + t0 * g.out_stride);
         auto issue_load = [&](int j) {
@@ -213,14 +225,25 @@ namespace
 {
     constexpr uint32_t kCfgRowOut = 11, kCfgRowStrides = 12, kCfgRowOutStride = 13, kCfgRowShape = 14;
     bool row_ok(const void* p, int stride) { return ((addr(p) | static_cast<uint32_t>(stride)) & 3) == 0 && stride <= 0xFFFF; }
-    void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words, int slot)
+    void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words, int slot,
+                 bool fwd_x = false)
     {
         cfg(kCfgRowOut, addr(out));
         cfg(kCfgRowStrides, (static_cast<uint32_t>(b_stride) << 16) | static_cast<uint32_t>(a_stride));
         cfg(kCfgRowOutStride, static_cast<uint32_t>(out_stride));
-        cfg(kCfgRowShape, (static_cast<uint32_t>(slot) << 16) | (static_cast<uint32_t>(words) << 8) |
-                              static_cast<uint32_t>(rows));
+        cfg(kCfgRowShape, (fwd_x ? 1u << 19 : 0u) | (static_cast<uint32_t>(slot) << 16) |
+                              (static_cast<uint32_t>(words) << 8) | static_cast<uint32_t>(rows));
     }
+
+    // What the X buffer holds after a forwarding row job.
+    struct XResident
+    {
+        const int8_t* x;
+        int stride, K, T;
+    } g_x_resident = {nullptr, 0, 0, 0};
+
+    // Forwarding needs the rows to fit one X load (16-token groups of K / 4 words).
+    bool forward_ok(int rows, int words) { return rows <= kMaxChunk && (rows + 15) / 16 * words <= kXWordsPerBank; }
 }
 
 bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
@@ -260,24 +283,36 @@ bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride
 }
 
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot)
+                          int out_stride, int rows, int words, int slot, bool fwd_x)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
-    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot);
+    fwd_x = fwd_x && forward_ok(rows, words);
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x);
     npu_op<0x1B>(addr(a), addr(b));
+    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows} : XResident{nullptr, 0, 0, 0};
     return true;
 }
 
 bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
-                                 int rows, int words, int slot)
+                                 int rows, int words, int slot, bool fwd_x)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 128 || words < 1 || words > 128) return false;
     if (!row_ok(a, 0) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
-    row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, slot);
+    fwd_x = fwd_x && forward_ok(rows, words);
+    row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, slot, fwd_x);
     npu_op<0x1B>(addr(a), addr(b));
+    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows} : XResident{nullptr, 0, 0, 0};
     return true;
 }
+
+bool npu_x_resident(const int8_t* x, int x_stride, int K, int T)
+{
+    return x && x == g_x_resident.x && x_stride == g_x_resident.stride && K == g_x_resident.K &&
+           T >= 1 && T <= g_x_resident.T;
+}
+
+void npu_x_forget() { g_x_resident = {nullptr, 0, 0, 0}; }
 
 bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_stride, int rows, int len,
                        bool monotone)

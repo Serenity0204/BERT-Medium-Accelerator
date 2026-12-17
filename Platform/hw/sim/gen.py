@@ -2,6 +2,7 @@
 """Generate NPU test vectors, commands, and exact TFLM-style expected outputs."""
 import math, random, sys
 import numpy as np
+import os
 
 BASE = 0x60000000
 MEMB = 1 << 22
@@ -54,14 +55,15 @@ def quantize_multiplier(real):
 def cmd(f7, a, b):
     cmds.append((f7, a & 0xFFFFFFFF, b & 0xFFFFFFFF))
 
-def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax):
+def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True):
     k4 = (K + 3) // 4
-    tc = min(T, (2048 // k4) * 16)
+    tc = min(T, 128, (4096 // k4) * 16)
     for t0 in range(0, T, tc):
         tt = min(tc, T - t0)
         for i, v in enumerate([K, tt, ws, os_, xoff, woff, mult, shift, zp, amin, amax]):
             cmd(0x00, v, i)
-        cmd(0x10, BASE + xa + t0 * xs, (tt << 16) | xs)
+        if xload:
+            cmd(0x10, BASE + xa + t0 * xs, (tt << 16) | xs)
         nb = (N + 15) // 16
         def lw(j):
             waddr = wa + (j * 16 if km else j * 16 * ws)
@@ -120,7 +122,8 @@ which = sys.argv[2] if len(sys.argv) > 2 else "all"
 if which in ("all", "fc"):
     test("fc", 125, 512, 48, xoff=56, real=0.0013)
 if which in ("all", "fc_big"):
-    test("fc_chunked_relu", 125, 2048, 32, xoff=128, real=0.00031, zp=-128, relu=True)
+    test("fc_full_relu", 125, 2048, 32, xoff=128, real=0.00031, zp=-128, relu=True)
+    test("fc_chunked", 150, 1600, 24, xoff=-7, real=0.00035, zp=9)
 if which in ("all", "scores"):
     test("scores", 125, 64, 125, xs=512, ws=512, os_=125, xoff=-11, woff=3, bias=False,
          real=0.0021, zp=-37, oskew=3)
@@ -181,6 +184,11 @@ if which in ("all", "skip", "netlist"):
     skip_test("skip2", 125, 64, 512, 24, frac_dead=0.9)
     skip_test("gath", 37, 96, 160, 40, kmajor=True)
     skip_test("gath2", 125, 64, 512, 32, frac_dead=0.9, kmajor=True)
+if which in ("all", "skip"):
+    skip_test("gath_wide", 125, 32, 2048, 32, frac_dead=0.3, kmajor=True)
+if which in ("all", "xupper", "netlist"):
+    # 8 groups x 275 words: X buffer words above 2048
+    test("x_upper", 125, 1100, 16, xoff=-3, real=0.0004, zp=2, xskew=1)
 if which in ("all", "small"):
     test("small_n2", 1, 512, 2, xoff=0, real=0.0002, zp=-128)
 
@@ -255,7 +263,13 @@ def ew_test(n_quads):
 
 def make_slot(slot, mode):
     """Random parameters for one EW slot, written with EW_CFG commands."""
-    sa, sb, so = [float(10 ** rng.uniform(-3, 0)) for _ in range(3)]
+    while True:
+        # redraw scales whose output multiplier would need a left shift
+        sa, sb, so = [float(10 ** rng.uniform(-3, 0)) for _ in range(3)]
+        mx = 2.0 * max(sa, sb)
+        lim = mx * mx / ((1 << 14) * so / 100.0) if mode == 3 else mx / ((1 << 20) * so)
+        if mode == 0 or lim < 0.5:
+            break
     za, zb, zo = [int(rng.integers(-128, 128)) for _ in range(3)]
     p = dict(oa=-za, ob=-zb, zo=zo, mode=mode, l1=0, m1=0, r1=0, m2=0, r2=0)
     if mode == 0:
@@ -291,11 +305,29 @@ def ew_ref(p, a, b):
     o = mbqm(wrap32(raw << p["lo"]), p["mo"], -p["ro"]) + p["zo"]
     return min(max(o, p["mn"]), p["mx"])
 
-def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, slot):
+def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, slot, fwd=False):
     cmd(0x00, BASE + o_base, 11)
     cmd(0x00, (b_stride << 16) | a_stride, 12)
     cmd(0x00, o_stride, 13)
-    cmd(0x00, (slot << 16) | (words << 8) | rows, 14)
+    cmd(0x00, (int(fwd) << 19) | (slot << 16) | (words << 8) | rows, 14)
+
+def fwd_gemm(name, X, N):
+    """GEMM on X rows the previous row job forwarded into the X buffer (no LOAD_X)."""
+    T, K = X.shape
+    W = rng.integers(-128, 128, size=(N + 16, K), dtype=np.int64)
+    B = rng.integers(-20000, 20000, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    wa = alloc(W.size); mem[wa:wa + W.size] = W.astype(np.int8).view(np.uint8).ravel()
+    ba = alloc(4 * B.size); mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
+    oa = alloc(T * N + 8)
+    xoff, woff, zp = 37, -5, 3
+    mult, shift = quantize_multiplier(0.00071)
+    acc = (X + xoff) @ (W[:N] + woff).T + B[:N]
+    exp = np.zeros((T, N), dtype=np.int64)
+    for t in range(T):
+        for n in range(N):
+            exp[t, n] = min(max(mbqm(int(acc[t, n]), mult, shift) + zp, -128), 127)
+    gemm(T, K, N, 0, K, wa, K, False, ba, oa, N, xoff, woff, mult, shift, zp, -128, 127, xload=False)
+    checks.append((oa, exp, N, name))
 
 def ew_row_test(name, rows, words, astr, bstr, ostr, mode=1, skew=0):
     p = make_slot(6, mode)
@@ -311,7 +343,25 @@ def ew_row_test(name, rows, words, astr, bstr, ostr, mode=1, skew=0):
     cmd(0x40, 0, 0)
     checks.append((oa, exp, ostr, name))
 
-def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0):
+def perm_rows(reps):
+    # row r: a permutation of base row reps[r] (same mean and variance, so the
+    # same (inv, mean) offset-cache key), the first use of a base unpermuted
+    nb = max(reps) + 1
+    base = np.zeros((nb, 512), dtype=np.int64)
+    for b in range(nb):              # spread means and variances over the bases
+        c = int(rng.integers(-100, 100)); w = int(rng.integers(4, 128))
+        base[b] = np.clip(rng.integers(c - w, c + w + 1, size=512), -128, 127)
+    out, seen = [], set()
+    for b in reps:
+        out.append(base[b] if b not in seen else base[b][rng.permutation(512)])
+        seen.add(b)
+    return np.array(out, dtype=np.int64)
+
+# offset cache: repeats near and far (16 entries, replaced in order), runs of one base
+CACHE_REPS = [0, 1, 2, 0, 3, 1, 4, 5, 2, 6, 0, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 1, 18, 19,
+              0, 3, 3, 5, 19, 18, 4, 4, 4, 2, 2, 6, 7, 8, 8]
+
+def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0, fwd_n=0, reps=None):
     # gather: A rows picked from a table of `gather` rows through the offset table (a_stride 0xFFFF)
     # fuse: ADD+LN job, LN of slot 6 = ADD(A[r], B[r]) (A rows astr apart, 0 = broadcast)
     W = 128
@@ -356,7 +406,11 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0):
         A = rng.integers(-128, 128, size=(gather if gather else 1 if astr == 0 else rows, 512), dtype=np.int64)
         ids = [int(v) for v in rng.integers(0, gather, size=rows)] if gather else None
         B = rng.integers(-128, 128, size=(rows, 512), dtype=np.int64)
-        if rows >= 4:                # repeated rows: the row unit reuses gain and offset
+        if reps:                     # constant broadcast A: ADD(A, B) keeps B's permutations
+            assert astr == 0 and not gather and len(reps) == rows
+            A[:] = min(max(-int(P6["oa"]), -128), 127)   # a + oa = 0 where possible: less saturation
+            B = perm_rows(reps)
+        elif rows >= 4:              # repeated rows: the row unit reuses gain and offset
             B[2] = B[1]
             B[3] = np.clip(B[1] + 2, -128, 127)
         aa = alloc(A.size); mem[aa:aa + A.size] = A.astype(np.int8).view(np.uint8).ravel()
@@ -369,7 +423,10 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0):
     else:
         X = rng.integers(-128, 128, size=(rows, 512), dtype=np.int64)
         X[0, :] = 7                      # constant row: variance at the low end
-        if rows >= 4:                    # repeated rows: the row unit reuses gain and offset
+        if reps:
+            assert len(reps) == rows
+            X = perm_rows(reps)
+        elif rows >= 4:                  # repeated rows: the row unit reuses gain and offset
             X[2] = X[1]
             X[3] = np.clip(X[1] + 3, -128, 127)
         xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
@@ -381,6 +438,7 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0):
         mean = meanf(sum(x))
         sq = [ew_ref(P[0], xi, mean) for xi in x]
         var = varf(sum(sq))
+        if os.environ.get("GEN_DEBUG"): print(name, r, "mean", mean, "var", var, "x", min(x), max(x))
         iv = inv[var + 128]
         for i in range(512):
             g = ew_ref(P[1], iv, int(gamma[i]))
@@ -389,11 +447,13 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=512, gather=0):
             mx = ew_ref(P[4], x[i], g)
             exp[r, i] = ew_ref(P[5], mx, off)
     if fuse:
-        row_cfg(oa, 0xFFFF if gather else astr, 512, ostr, rows, W, 6)
+        row_cfg(oa, 0xFFFF if gather else astr, 512, ostr, rows, W, 6, fwd=fwd_n > 0)
         cmd(0x1B, BASE + aa, BASE + ba)
     else:
-        row_cfg(oa, 512, 0, ostr, rows, W, 0)
+        row_cfg(oa, 512, 0, ostr, rows, W, 0, fwd=fwd_n > 0)
         cmd(0x19, BASE + xa, 0)
+    if fwd_n:
+        fwd_gemm(name + "_fwd_gemm", exp, fwd_n)
     cmd(0x40, 0, 0)
     checks.append((oa, exp, ostr, name))
 
@@ -472,6 +532,11 @@ if which in ("all", "smx", "netlist"):
     smx_test("smx_short", 4, 37, 40, 44, iskew=2)
     smx_test("smx_mono", 9, 125, 125, 125, iskew=3, oskew=1, mono=True, classes=4)
     smx_test("smx_mono_short", 5, 37, 40, 44, iskew=1, mono=True)
+if which in ("all", "smx"):
+    # two columns per cycle: lengths 1 to 3 end on a half-filled step
+    smx_test("smx_len1", 3, 1, 4, 4, iskew=3)
+    smx_test("smx_len2_mono", 3, 2, 4, 4, iskew=1, mono=True)
+    smx_test("smx_len3_mono", 4, 3, 5, 7, iskew=2, oskew=1, mono=True)
 
 if which in ("all", "row", "netlist"):
     ew_row_test("ewrow_add", 5, 128, 512, 516, 512)
@@ -480,6 +545,12 @@ if which in ("all", "row", "netlist"):
     ln_test("addln", 5, fuse=True)
     ln_test("addln_bcast", 4, ostr_extra=64, fuse=True, astr=0)
     ln_test("addln_gather", 7, fuse=True, gather=11)
+if which in ("all", "row", "netlist", "fwd"):
+    ln_test("ln_fwd", 5, fwd_n=16)
+    ln_test("addln_fwd", 37, fuse=True, fwd_n=40)
+if which in ("all", "row", "lncache", "netlist"):
+    ln_test("ln_cache", len(CACHE_REPS), reps=CACHE_REPS)
+    ln_test("addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24)
 
 if which in ("all", "ew"):
     ew_test(2000)
