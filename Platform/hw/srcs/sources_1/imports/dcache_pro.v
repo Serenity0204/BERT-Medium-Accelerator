@@ -26,6 +26,12 @@ module dcache_pro(
     
 	// cpu interface //
 	input [31:0] cpu_daddr_i,
+	// cpu_daddr_i's index bits come from MEM.v's registered select between
+	// two registered addresses: cpu_idx_sel_i ? cpu_idx_slow_i : cpu_idx_fast_i.
+	// The RAM index uses them directly (one mux layer instead of two).
+	input [8:0] cpu_idx_fast_i,
+	input [8:0] cpu_idx_slow_i,
+	input cpu_idx_sel_i,
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
@@ -78,7 +84,7 @@ module dcache_pro(
 	reg dty_i;
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
+    (* max_fanout = 40 *) reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
@@ -366,21 +372,22 @@ module dcache_pro(
 
     
 	// Define cache input (see idle_r, held_r, walk_r, recomp_r above; any
-	// other state, EXC or CL_DONE, gets zeros as before)
+	// other state, EXC or CL_DONE, gets zeros as before). The non-idle
+	// choice depends only on registers and settles in parallel.
+	wire [8:0] alt_idx = held_r ? hold_idx_i : walk_r ? walk_idx : 9'd0;
+	wire [17:0] alt_tag = held_r ? hold_tag_i : walk_r ? walk_tag : 18'd0;
+`ifndef SYNTHESIS
+	always @(posedge clk) if (rst_n && (cpu_idx_sel_i ? cpu_idx_slow_i : cpu_idx_fast_i) !== idx_i)
+		$display("DCACHE_IDX_MISMATCH t=%0t", $time);
+`endif
 	always@(*)begin
 		cache_mem_data_i = rm_data;
 		if(idle_r)begin
 			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;end
-		else if(held_r)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;end
-		else if(walk_r)begin
-			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;end
+			cache_idx_i = cpu_idx_sel_i ? cpu_idx_slow_i : cpu_idx_fast_i;end
 		else begin
-			cache_tag_i = 0;
-			cache_idx_i = 0;end
+			cache_tag_i = alt_tag;
+			cache_idx_i = alt_idx;end
 		if(idle_r)begin
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;

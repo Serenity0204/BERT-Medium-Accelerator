@@ -66,6 +66,8 @@ module Exec(
     // forwarding
     ,input [4:0]  MEM_rd_i
     ,input        MEM_reg_wr_en_i
+    ,input        MEM_en_i          // EX_MEM_Reg's enable this cycle
+    ,input [4:0]  MEM_rd_next_i     // EX_MEM_Reg's rd input (before its clear)
     ,input [31:0] MEM_fwd_data_i
     ,input [4:0] WB_rd_i
     ,input WB_reg_wr_en_i
@@ -109,6 +111,10 @@ module Exec(
     ,output wire [31:0] target_o   // branch/jump target, see below
     // Branch
     ,output wire        br_taken_o
+    ,output wire        cmp_eq_o
+    ,output wire        cmp_lt_o
+    ,output wire        cmp_ltu_o
+    ,output wire [2:0]  cmp_op_reg_o
 
     // load/store address + mask + rotated store-data, computed here instead of lsu.v (Phase 1 roadmap)
     ,output wire [31:0] mem_addr_o
@@ -209,12 +215,54 @@ PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .cle
 // Forwarding
 wire [1:0] EX_fwd1_sel;
 wire [1:0] EX_fwd2_sel;
+// The register-number compares are registered: each match bit is computed
+// one cycle ahead from the values the EX rs registers and the MEM/WB rd
+// registers will hold next.
+//  - EX's rs registers load rs*_i when en is high, else hold.
+//  - EX_MEM_Reg's rd loads MEM_rd_next_i when MEM_en_i is high, else holds.
+//  - The MEM/WB register is enabled every cycle (WB_en = 1), so its next rd
+//    is the current MEM_rd_i.
+// Clears are left out on purpose. A cleared EX is a bubble, which uses no
+// operand. A cleared MEM or WB register also has its reg_wr_en at 0, and the
+// forward select still checks reg_wr_en from the registers themselves.
+// The four candidates of each MEM match are computed from registers, so the
+// enables only drive the last mux.
+function fwd_eq(input [4:0] rs, input [4:0] rd);
+    fwd_eq = (rs == rd) && (rd != 5'd0);
+endfunction
+// Replicated: each bit steers 32 forwarding muxes and the branch compare.
+(* max_fanout = 12 *) reg mq1, mq2, wq1, wq2;
+always @(posedge clk or negedge rst_n) begin
+    if (~rst_n) begin
+        mq1 <= 1'b0; mq2 <= 1'b0; wq1 <= 1'b0; wq2 <= 1'b0;
+    end else begin
+        mq1 <= en ? (MEM_en_i ? fwd_eq(rs1_i, MEM_rd_next_i) : fwd_eq(rs1_i, MEM_rd_i))
+                  : (MEM_en_i ? fwd_eq(rs1_o, MEM_rd_next_i) : fwd_eq(rs1_o, MEM_rd_i));
+        mq2 <= en ? (MEM_en_i ? fwd_eq(rs2_i, MEM_rd_next_i) : fwd_eq(rs2_i, MEM_rd_i))
+                  : (MEM_en_i ? fwd_eq(rs2_o, MEM_rd_next_i) : fwd_eq(rs2_o, MEM_rd_i));
+        wq1 <= en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i);
+        wq2 <= en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i);
+    end
+end
+
 ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
+    .MEM_match1(mq1), .MEM_match2(mq2), .MEM_reg_wr_en(MEM_reg_wr_en_i),
+    .WB_match1(wq1),  .WB_match2(wq2),  .WB_reg_wr_en(WB_reg_wr_en_i),
     .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
 );
+
+`ifdef FWD_CHECK
+// Simulation only: the registered matches must give the same selects as the
+// direct compares whenever EX holds a real instruction.
+always @(posedge clk) if (rst_n && pc_valid_o) begin
+    if (((MEM_reg_wr_en_i && fwd_eq(rs1_o, MEM_rd_i)) ? 2'd2 :
+         (WB_reg_wr_en_i && fwd_eq(rs1_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd1_sel ||
+        ((MEM_reg_wr_en_i && fwd_eq(rs2_o, MEM_rd_i)) ? 2'd2 :
+         (WB_reg_wr_en_i && fwd_eq(rs2_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd2_sel)
+        $display("FWD_MISMATCH t=%0t pc=%h rs1=%0d rs2=%0d mem_rd=%0d wb_rd=%0d sel=%0d/%0d",
+                 $time, pc_o, rs1_o, rs2_o, MEM_rd_i, WB_rd_i, EX_fwd1_sel, EX_fwd2_sel);
+end
+`endif
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
@@ -411,8 +459,10 @@ BranchUnit m_Branch(
     .reg_rd_data1(current_fwd_data1),
     .reg_rd_data2(current_fwd_data2),
 
-    .br_taken(br_taken_o)
+    .br_taken(br_taken_o),
+    .cmp_eq(cmp_eq_o), .cmp_lt(cmp_lt_o), .cmp_ltu(cmp_ltu_o)
 );
+assign cmp_op_reg_o = cmp_op_o;
 assign Br_done = Br_start;
 
 // CSR =========================

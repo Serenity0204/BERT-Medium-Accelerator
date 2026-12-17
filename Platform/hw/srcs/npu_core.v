@@ -348,9 +348,15 @@ module npu_core (
         end
     end
 
-    wire [5:0] ls = shift > 0 ? shift[5:0] : 6'd0;
-    wire [5:0] rs = shift < 0 ? 6'd0 - shift[5:0] : 6'd0;
-    wire signed [31:0] q5_mask = (32'sd1 <<< rs) - 32'sd1;
+    // Shift amounts and rounding mask, registered from the configuration
+    // (which changes only while the core is idle).
+    reg [5:0] ls, rs;
+    reg signed [31:0] q5_mask;
+    always @(posedge clk) begin
+        ls <= shift > 0 ? shift[5:0] : 6'd0;
+        rs <= shift < 0 ? 6'd0 - shift[5:0] : 6'd0;
+        q5_mask <= (32'sd1 <<< (shift < 0 ? 6'd0 - shift[5:0] : 6'd0)) - 32'sd1;
+    end
     wire signed [63:0] q4n_r [0:1];
     wire signed [31:0] q5_res [0:1];
     wire signed [31:0] q6_c [0:1];

@@ -281,7 +281,12 @@ module npu_row (
     reg [2:0] bitn;
     reg srch;   // binary search running
     wire [7:0] cand = lo | (8'd1 << bitn);
-    wire signed [17:0] thr = st == S_MEAN ? mean_thr[cand] : var_thr[cand];
+    wire signed [17:0] thr_c = st == S_MEAN ? mean_thr[cand] : var_thr[cand];
+    // Each search step takes two cycles (timing): the threshold of cand is
+    // registered in the first (srch_ph = 0), compared in the second.
+    reg srch_ph;
+    reg signed [17:0] thr;
+    always @(posedge clk) thr <= thr_c;
     wire signed [17:0] key = st == S_MEAN ? xsum[s] : sum2;
     wire [8:0] inv_e = inv_lut[lo];   // tables are indexed by value + 128
     // lookup in S_INV, used in S_OC (tags are unique: an entry is added only on a miss)
@@ -390,26 +395,25 @@ module npu_row (
     // (timing). The row reads cmax/cseen at least two cycles after its last
     // word arrives (ld_busy falls, then rdy_a, then S_WAIT -> S_XM).
     reg lq_we, lq_buf;
-    reg [3:0] lq_ok;
-    reg [1:0] lq_cls [0:3];
-    reg signed [7:0] lq_byte [0:3];
+    // Each class's candidate bytes are decoded before the register, so only
+    // the max tree sits between it and cmax.
+    reg signed [7:0] lq_v [0:15];   // [4 * class + byte]: the byte, or -128
+    reg [3:0] lt_any;               // per class: any byte of this word
+    integer lc, lk;
     always @(posedge clk) begin
         lq_buf <= lt_buf;
-        lq_ok <= {lt_ok[3], lt_ok[2], lt_ok[1], lt_ok[0]};
-        lq_cls[0] <= lt_cls[0]; lq_cls[1] <= lt_cls[1]; lq_cls[2] <= lt_cls[2]; lq_cls[3] <= lt_cls[3];
-        lq_byte[0] <= lt_byte[0]; lq_byte[1] <= lt_byte[1]; lq_byte[2] <= lt_byte[2]; lq_byte[3] <= lt_byte[3];
+        for (lc = 0; lc < 4; lc = lc + 1) begin
+            for (lk = 0; lk < 4; lk = lk + 1)
+                lq_v[4 * lc + lk] <= lt_ok[lk] && lt_cls[lk] == lc ? lt_byte[lk] : -8'sd128;
+            lt_any[lc] <= (lt_ok[0] && lt_cls[0] == lc) || (lt_ok[1] && lt_cls[1] == lc) ||
+                          (lt_ok[2] && lt_cls[2] == lc) || (lt_ok[3] && lt_cls[3] == lc);
+        end
     end
     wire signed [7:0] lt_m [0:3];   // per class: largest byte of this word (-128 if none)
-    wire [3:0] lt_any;
     generate
         for (gj = 0; gj < 4; gj = gj + 1) begin : ltc
-            wire signed [7:0] v0 = lq_ok[0] && lq_cls[0] == gj ? lq_byte[0] : -8'sd128;
-            wire signed [7:0] v1 = lq_ok[1] && lq_cls[1] == gj ? lq_byte[1] : -8'sd128;
-            wire signed [7:0] v2 = lq_ok[2] && lq_cls[2] == gj ? lq_byte[2] : -8'sd128;
-            wire signed [7:0] v3 = lq_ok[3] && lq_cls[3] == gj ? lq_byte[3] : -8'sd128;
-            assign lt_m[gj] = smax(smax(v0, v1), smax(v2, v3));
-            assign lt_any[gj] = (lq_ok[0] && lq_cls[0] == gj) || (lq_ok[1] && lq_cls[1] == gj) ||
-                                (lq_ok[2] && lq_cls[2] == gj) || (lq_ok[3] && lq_cls[3] == gj);
+            assign lt_m[gj] = smax(smax(lq_v[4 * gj], lq_v[4 * gj + 1]),
+                                   smax(lq_v[4 * gj + 2], lq_v[4 * gj + 3]));
         end
     endgenerate
     reg p2v, p2v1;
@@ -554,6 +558,7 @@ module npu_row (
             inuse <= 0;
             err_pulse <= 0;
             srch <= 0;
+            srch_ph <= 0;
             p1v <= 0;
             p1v1 <= 0;
             p2v <= 0;
@@ -732,7 +737,8 @@ module npu_row (
                     bitn <= 3'd7;
                     srch <= 1;
                 end
-                S_MEAN: begin
+                S_MEAN: if (!srch_ph) srch_ph <= 1; else begin
+                    srch_ph <= 0;
                     if (key >= thr) lo <= cand;
                     if (bitn == 3'd0) begin
                         st <= S_P1;
@@ -747,7 +753,8 @@ module npu_row (
                     lo <= 0;
                     bitn <= 3'd7;
                 end
-                S_VAR: begin
+                S_VAR: if (!srch_ph) srch_ph <= 1; else begin
+                    srch_ph <= 0;
                     if (key >= thr) lo <= cand;
                     if (bitn == 3'd0) st <= S_INV;   // lo now settles to the variance index
                     else bitn <= bitn - 3'd1;

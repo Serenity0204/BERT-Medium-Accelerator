@@ -6,8 +6,15 @@ module BranchUnit (
     input signed [31:0] reg_rd_data1,
     input signed [31:0] reg_rd_data2,
 
-    output br_taken // inst br taken
+    output br_taken, // inst br taken
+    // raw compares (Backend_top builds the flush decision from them)
+    output cmp_eq,
+    output cmp_lt,
+    output cmp_ltu
 );
+assign cmp_eq  = reg_rd_data1 == reg_rd_data2;
+assign cmp_lt  = reg_rd_data1 < reg_rd_data2;
+assign cmp_ltu = $unsigned(reg_rd_data1) < $unsigned(reg_rd_data2);
 // 0 beq
 // 1 bne
 // 2 blt

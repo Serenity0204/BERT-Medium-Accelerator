@@ -95,6 +95,7 @@ wire [4:0]  MEM_rd;
 
 wire ID_reads_pending_load;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
+wire [ 4:0] pending_rd;
 
 // A RAS-predicted jalr (see RAS.v) only needs the real EX-verified flush
 // when the prediction was actually wrong. A non-predicted jal/jalr
@@ -149,7 +150,34 @@ wire control_mispredict = control_resolved &&
 
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-wire redirect_flush = control_mispredict | fencei_flush;
+// redirect_flush = control_mispredict | fencei_flush, built so that the
+// three raw compares (the late inputs, after forwarding and a carry chain)
+// come last (85 MHz timing). Every other term is settled first:
+//  - flush_early: jumps, fence.i, and a branch whose cmp_op is not one of
+//    the six compares (resolves not-taken).
+//  - fe1/fe0: a branch flushes when eq is 1 / 0 (beq, bne), likewise for
+//    lt (blt, bge) and ltu (bltu, bgeu).
+wire EX_cmp_eq, EX_cmp_lt, EX_cmp_ltu;
+wire br_chk = EX_pc_valid_out && EX_done && EX_is_br_out;
+wire pt = EX_pred_taken_out;
+wire [2:0] cop = EX_cmp_op_out;
+wire fe1 = br_chk && ((cop == 3'd0 && !pt) || (cop == 3'd1 && pt));
+wire fe0 = br_chk && ((cop == 3'd0 && pt) || (cop == 3'd1 && !pt));
+wire fl1 = br_chk && ((cop == 3'd2 && !pt) || (cop == 3'd3 && pt));
+wire fl0 = br_chk && ((cop == 3'd2 && pt) || (cop == 3'd3 && !pt));
+wire fu1 = br_chk && ((cop == 3'd4 && !pt) || (cop == 3'd5 && pt));
+wire fu0 = br_chk && ((cop == 3'd4 && pt) || (cop == 3'd5 && !pt));
+wire flush_early = fencei_flush ||
+    (EX_pc_valid_out && EX_done && EX_is_j_out &&
+     ((!EX_is_jalr && !pt) || EX_jalr_needs_flush)) ||
+    (br_chk && cop[2:1] == 2'b11 && pt);
+wire redirect_flush = flush_early || (EX_cmp_eq ? fe1 : fe0) ||
+                      (EX_cmp_lt ? fl1 : fl0) || (EX_cmp_ltu ? fu1 : fu0);
+
+`ifdef FWD_CHECK
+always @(posedge clk) if (rst_n && redirect_flush != (control_mispredict | fencei_flush))
+    $display("FLUSH_MISMATCH t=%0t pc=%h", $time, EX_pc_out);
+`endif
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
@@ -344,6 +372,7 @@ Exec m_EX(
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
     .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
+    .MEM_en_i         (MEM_en), .MEM_rd_next_i    (buffer_valid ? pending_rd : EX_rd_out),
     .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
@@ -354,7 +383,8 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out), .target_o (EX_target),
+    .br_taken_o       (br_taken), .cmp_eq_o (EX_cmp_eq), .cmp_lt_o (EX_cmp_lt), .cmp_ltu_o (EX_cmp_ltu),
+    .cmp_op_reg_o     (EX_cmp_op_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out), .target_o (EX_target),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -453,7 +483,7 @@ wire EX_live_reg_wr_en = EX_reg_wr_en_out & EX_pc_valid_out & EX_is_impl_out & ~
 // rolling a parallel set of registers.
 wire        pending_pc_valid, pending_is_impl, pending_reg_wr_en;
 wire [31:0] pending_pc_p4, pending_result;
-wire [ 4:0] pending_rd;
+// pending_rd is declared near the top (the EX forwarding match uses it).
 wire        pending_mem_rd_en, pending_mem_wr_en;
 wire [ 3:0] pending_mem_ctrl;
 wire [31:0] pending_mem_addr, pending_mem_data_wr, pending_inst, pending_rb_data;
@@ -606,6 +636,8 @@ MUL_DIV_top m_MUL_DIV_top(
 // is the whole memory subsystem interface -- one request in, one completion out.
 wire        mem_hit;
 wire [31:0] mem_dcache_daddr, mem_dcache_data;
+wire [ 8:0] mem_dcache_idx_fast, mem_dcache_idx_slow;
+wire        mem_dcache_idx_sel;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
@@ -649,6 +681,7 @@ MEM m_MEM (
     .mem_confirmed_hit_o (mem_confirmed_hit),
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
+    .dcache_idx_fast_o   (mem_dcache_idx_fast), .dcache_idx_slow_o (mem_dcache_idx_slow), .dcache_idx_sel_o (mem_dcache_idx_sel),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
@@ -705,6 +738,7 @@ wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_resu
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
+    .cpu_idx_fast_i    (mem_dcache_idx_fast), .cpu_idx_slow_i (mem_dcache_idx_slow), .cpu_idx_sel_i (mem_dcache_idx_sel),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i),
     .cpu_data0_o (dcache_in_value0), .cpu_data1_o (dcache_in_value1), .cpu_data_sel_o (dcache_in_sel), .dcache_rdy_o      (),

@@ -81,6 +81,9 @@ module MEM
 
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
+    ,output  [ 8:0]  dcache_idx_fast_o   // dcache_daddr_o = slow_sel ? slow : fast
+    ,output  [ 8:0]  dcache_idx_slow_o
+    ,output          dcache_idx_sel_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -291,6 +294,9 @@ always @(posedge clk_i or negedge rst_i) begin
         slow_sel <= 1'b1;
 end
 assign dcache_daddr_o  = slow_sel ? mmu_dcache_addr : reg_mem_addr_i;
+assign dcache_idx_fast_o = reg_mem_addr_i[13:5];
+assign dcache_idx_slow_o = mmu_dcache_addr[13:5];
+assign dcache_idx_sel_o  = slow_sel;
 assign dcache_data_o   = slow_sel ? mmu_dcache_data : reg_mem_data_wr_i;
 assign dcache_mask_o   = slow_sel ? mmu_dcache_mask : reg_mem_mask_i;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;

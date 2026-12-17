@@ -23,7 +23,8 @@ module tb;
 
     dcache_pro dut (
         .clk(clk), .rst_n(rst_n),
-        .cpu_daddr_i(addr), .cpu_data_i(wdata), .mask_i(mask),
+        .cpu_daddr_i(addr), .cpu_idx_fast_i(addr[13:5]), .cpu_idx_slow_i(9'd0), .cpu_idx_sel_i(1'b0),
+        .cpu_data_i(wdata), .mask_i(mask),
         .cpu_req_wr(req_wr), .cpu_req_rd(req_rd),
         .cpu_data_o(rdata), .dcache_rdy_o(rdy), .dcache_data_vld_o(dvld), .d_exception(exc), .hit_o(hit),
         .invalidate_i(inval), .flush_i(1'b0), .writeback_i(1'b0),
