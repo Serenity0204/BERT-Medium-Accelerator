@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 85 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 85 MHz (WNS +0.033 ns, WHS +0.017 ns).
+All 5 public cases pass. Timing is met at 90 MHz (WNS +0.114 ns, WHS +0.007 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 139 ms** (695 ms for all 5; 129 to 148 ms per sample, 11.8M cycles on average at 85 MHz) |
+| This design | **about 132 ms** (661 ms for all 5; 122 to 141 ms per sample, 11.9M cycles on average at 90 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns that the k-skip drops differs.
 
@@ -132,7 +132,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | LayerNorm pass overlap | A LayerNorm pass whose result goes back into the row buffer starts while the previous pass is still draining the EW pipeline. |
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
 
-### NPU pipeline changes for 70 to 85 MHz
+### NPU pipeline changes for 70 to 90 MHz
 
 Each change shortens a path that was too long. None changes a result.
 
@@ -147,7 +147,11 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_core.v`: the drain pipeline has 10 stages instead of 8. The tile read and the bias add are separate stages, and the zero-point clamp result is registered before row assembly and the k-mask update.
 - `NPU.v`, `npu_row.v`: the command-queue read pointer and the row unit's X-buffer write enable carry a `max_fanout` attribute, so synthesis replicates their drivers.
 - `npu_core.v`: the requantize shift amounts and rounding mask are registered from the configuration, which changes only while the core is idle.
-- `npu_row.v`, softmax maximum: each class's candidate bytes are selected before the pipeline register, so only the max tree is left in front of the running maxima.
+- `npu_row.v`, softmax maximum: each class's candidate bytes are selected before the pipeline register, and each word's per-class maximum is registered once more before it updates the running maxima. The last update lands before the row can read them: the row reads them no earlier than three cycles after its last word.
+- `npu_loader.v`, read data: the scatter has a second stage. The first looks up the beat's k-mask bits, the second packs the kept bytes and selects lanes. `busy` waits for both stages.
+- `npu_loader.v`, read requests: the next row address for a step of 1 and of 4 is added in parallel with the k-mask lookup, which then picks one. The last-burst flag is `remaining <= 256 && remaining <= to_page`, which equals `ar_word + burst == row_words` because the burst is the smallest of the three.
+- `npu_ew.v`, `npu_row.v`: the EW result FIFO also stores each word's byte sum, computed when the word is written. The row unit adds that sum to its row sums instead of adding the bytes after the FIFO read.
+- `npu_core.v`: the multiplier-input valid and accumulator clear are replicated (`max_fanout`); each drove the whole 16×16 array.
 - `npu_row.v`, LayerNorm: each binary-search step for the mean and variance index takes two cycles (the threshold is registered, then compared). This adds 16 cycles per row, about 0.3% of an inference.
 
 ## Software
@@ -164,7 +168,7 @@ The NPU has no hardware cache coherence.
 - After a job, it invalidates the output lines (`cbo.inval`).
 - Inside the fused encoder layers, the full write-back runs only before the first layer. Later layers read and write only NPU-written buffers, so they clean just the one CPU-written softmax row of a degenerate layer (`cbo.clean` per line). A `fence.i` costs about 3000 cycles and also empties the I-cache.
 
-### CPU changes for 65 to 85 MHz
+### CPU changes for 65 to 90 MHz
 
 The CPU's critical paths ran from the branch and D-cache decisions into the frontend's enables and into the D-cache RAMs. These changes in `Platform/hw/srcs/sources_1/imports/` fix this:
 
@@ -186,6 +190,9 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `Exec.v`, `ForwardUnit.v`, `Backend_top.v`: the forwarding compares (EX rs against MEM and WB rd) are registered. Each match bit is computed a cycle early from the values the registers will hold next: an EX rs register loads the ID field when EX is enabled, the MEM rd register loads its input when MEM is enabled, and WB is enabled every cycle. Clears are left out: a cleared EX is a bubble, and a cleared MEM or WB register has its write enable at 0, which the select still checks.
 - `BranchUnit.v`, `Backend_top.v`: the branch flush is built with the three raw compares (equal, signed less, unsigned less) as the last inputs. The prediction, compare type, jump and `fence.i` terms are combined first, so only two logic levels follow the compare carry chains.
 - `dcache_pro.v`, `MEM.v`: the cache RAM index is selected in one step from the two registered addresses (the EX/MEM register and the MMU) and MEM's registered select, instead of through MEM's mux and then the cache's own. The held-miss and `fence.i` walk index is chosen in parallel.
+- `dcache_pro.v`: the registered state flags and the dirty, valid and LRU RAM writes come from forms in which the two way-match signals are the last inputs: in IDLE, explicit expressions; in the other states, a copy of the state machine without its IDLE branch, so it has no path from the tag compare. The original blocks still drive the state register and the other outputs, and a simulation-only check compares both forms every cycle.
+- `dcache_pro.v`: a miss write-back takes its victim way from the LRU bit registered a cycle earlier. WM is entered only from IDLE on the same set, and nothing writes that set's LRU bit in between.
+- `Exec.v`, `Backend_top.v`: the registered MEM forwarding match also includes the MEM register's write enable (its next value), so each forwarding mux is one 6-input function. The flush and EX clear nets are replicated (`max_fanout`), as is MEM's address select.
 
 ### Linker script
 

@@ -284,7 +284,7 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // whenever the cache is actually being asked for something. Mem ops are
 // serialized (PipelineCtrl.v ADMIT_ON_HIT = 0), so req_i never overlaps an
 // access in flight.
-reg slow_sel;
+(* max_fanout = 32 *) reg slow_sel;
 always @(posedge clk_i or negedge rst_i) begin
     if (~rst_i)
         slow_sel <= 1'b0;

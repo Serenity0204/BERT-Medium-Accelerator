@@ -26,6 +26,7 @@ module npu_ew (
     output can_push,
     input pop,
     output [31:0] result,
+    output [11:0] result_sum,   // signed sum of result's four bytes
     output has_result
 );
     localparam MUL = 2'd0, ADD = 2'd1, SUB = 2'd2, SQD = 2'd3;
@@ -185,6 +186,11 @@ module npu_ew (
     // ---------------- result FIFO ----------------
     localparam FD = 32;
     reg [31:0] fifo [0:FD-1];
+    // Each entry's byte sum is stored with it, so a reader that accumulates
+    // row sums (npu_row.v) does not add the bytes after the FIFO read.
+    reg [11:0] fsum [0:FD-1];
+    wire [11:0] s13_sum = {{4{s13o[0][7]}}, s13o[0]} + {{4{s13o[1][7]}}, s13o[1]} +
+                          {{4{s13o[2][7]}}, s13o[2]} + {{4{s13o[3][7]}}, s13o[3]};
     reg [4:0] f_wr, f_rd;
     reg [5:0] f_count;
     reg [4:0] inflight;
@@ -192,6 +198,7 @@ module npu_ew (
     assign can_push = {1'd0, inflight} + f_count < FD;
     assign has_result = f_count != 0;
     assign result = fifo[f_rd];
+    assign result_sum = fsum[f_rd];
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             f_wr <= 0;
@@ -201,6 +208,7 @@ module npu_ew (
         end else begin
             if (done_s) begin
                 fifo[f_wr] <= {s13o[3], s13o[2], s13o[1], s13o[0]};
+                fsum[f_wr] <= s13_sum;
                 f_wr <= f_wr + 5'd1;
             end
             if (pop) f_rd <= f_rd + 5'd1;

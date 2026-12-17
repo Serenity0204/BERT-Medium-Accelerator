@@ -282,13 +282,14 @@ module NPU (
     reg ew_cfg_we, ew_push, ew_pop;
     wire ew_can_push, ew_has;
     wire [31:0] ew_result;
+    wire [11:0] ew_sum;
     reg tab_we;
     npu_ew ew (
         .clk(clk), .rst_n(rst_n), .cfg_we(ew_cfg_we), .cfg_slot(r_rs2[6:4]),
         .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1),
         .push(row_mode ? rowu_push : ew_push), .slot(row_mode ? rowu_slot : r_f7[2:0]),
         .a4(row_mode ? rowu_a : r_rs1), .b4(row_mode ? rowu_b : r_rs2),
-        .can_push(ew_can_push), .pop(row_mode ? rowu_pop : ew_pop), .result(ew_result),
+        .can_push(ew_can_push), .pop(row_mode ? rowu_pop : ew_pop), .result(ew_result), .result_sum(ew_sum),
         .has_result(ew_has)
     );
 
@@ -301,7 +302,7 @@ module NPU (
         .ld_start(rowu_ld_start), .ld_base(rowu_ld_base), .ld_len(rowu_ld_len), .ld_busy(ld_busy),
         .rb_we(rb_we), .rb_addr(rb_addr), .rb_data(rb_data),
         .ew_push(rowu_push), .ew_slot(rowu_slot), .ew_a(rowu_a), .ew_b(rowu_b),
-        .ew_can_push(ew_can_push), .ew_pop(rowu_pop), .ew_result(ew_result), .ew_has(ew_has),
+        .ew_can_push(ew_can_push), .ew_pop(rowu_pop), .ew_result(ew_result), .ew_sum(ew_sum), .ew_has(ew_has),
         .row_valid(rowu_valid), .row_addr(rowu_addr), .row_data(rowu_data), .row_vc(rowu_vc),
         .row_ready(row_ready),
         .fx_we(fx_we), .fx_lane(fx_lane), .fx_addr(fx_addr), .fx_data(fx_data)

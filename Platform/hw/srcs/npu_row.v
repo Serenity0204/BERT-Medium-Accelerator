@@ -81,6 +81,7 @@ module npu_row (
     input ew_can_push,
     output ew_pop,
     input [31:0] ew_result,
+    input [11:0] ew_sum,      // signed byte sum of ew_result
     input ew_has,
 
     // writer
@@ -416,6 +417,17 @@ module npu_row (
                                    smax(lq_v[4 * gj + 2], lq_v[4 * gj + 3]));
         end
     endgenerate
+    // The word maxima are registered once more before they update cmax
+    // (timing). The last word's update lands at the end of the cycle after
+    // next; the row reads cmax no earlier than three cycles after that word
+    // (ld_busy falls a cycle after it, rdy_a is set from that, then S_WAIT
+    // moves to S_XM).
+    reg lm_we, lm_buf;
+    reg signed [7:0] lm [0:3];
+    always @(posedge clk) begin
+        lm_buf <= lq_buf;
+        lm[0] <= lt_m[0]; lm[1] <= lt_m[1]; lm[2] <= lt_m[2]; lm[3] <= lt_m[3];
+    end
     reg p2v, p2v1;
     reg [31:0] p2_acc, p2_acc1;
     wire acc_we = tab_we && tab_sel == 4'd8;
@@ -487,11 +499,11 @@ module npu_row (
 
     always @(posedge clk) begin
         p1_i <= x_i[6:0];
-        if (lq_we) begin
-            cmax[{lq_buf, 2'd0}] <= smax(cmax[{lq_buf, 2'd0}], lt_m[0]);
-            cmax[{lq_buf, 2'd1}] <= smax(cmax[{lq_buf, 2'd1}], lt_m[1]);
-            cmax[{lq_buf, 2'd2}] <= smax(cmax[{lq_buf, 2'd2}], lt_m[2]);
-            cmax[{lq_buf, 2'd3}] <= smax(cmax[{lq_buf, 2'd3}], lt_m[3]);
+        if (lm_we) begin
+            cmax[{lm_buf, 2'd0}] <= smax(cmax[{lm_buf, 2'd0}], lm[0]);
+            cmax[{lm_buf, 2'd1}] <= smax(cmax[{lm_buf, 2'd1}], lm[1]);
+            cmax[{lm_buf, 2'd2}] <= smax(cmax[{lm_buf, 2'd2}], lm[2]);
+            cmax[{lm_buf, 2'd3}] <= smax(cmax[{lm_buf, 2'd3}], lm[3]);
         end
         if (ld_start && ld_target[2:1] == 2'b00) begin
             cmax[{ld_target[0], 2'd0}] <= -8'sd128;
@@ -553,6 +565,7 @@ module npu_row (
             ld_wait <= 0;
             ld_prev <= 0;
             lq_we <= 0;
+            lm_we <= 0;
             rdy_a <= 0;
             rdy_b <= 0;
             inuse <= 0;
@@ -576,6 +589,7 @@ module npu_row (
             fx_we <= ew_pop && p_sink == SINK_WR && m_fwd;
             ld_prev <= ld_busy;
             lq_we <= lt_we;
+            lm_we <= lq_we;
 
             if (start && !active) begin
                 active <= 1;
@@ -660,8 +674,8 @@ module npu_row (
             if (ew_pop) begin
                 p_pop <= p_pop + 8'd1;
                 // ADD+LN: the row sum for the mean is taken from the ADD pass
-                if (m_fuse && p_sink[3:1] == 3'd0) xsum[p_sink[0]] <= xsum[p_sink[0]] + bytesum(ew_result);
-                if (p_sink == SINK_SUM) sum2 <= sum2 + bytesum(ew_result);
+                if (m_fuse && p_sink[3:1] == 3'd0) xsum[p_sink[0]] <= xsum[p_sink[0]] + $signed(ew_sum);
+                if (p_sink == SINK_SUM) sum2 <= sum2 + $signed(ew_sum);
                 if (p_sink == SINK_WR && m_fwd) begin
                     fx_lane <= pr_row[3:0];
                     fx_addr <= fx_grp + {5'd0, p_pop[6:0]};

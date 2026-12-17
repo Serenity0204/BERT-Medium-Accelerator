@@ -96,6 +96,7 @@ wire [4:0]  MEM_rd;
 wire ID_reads_pending_load;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 wire [ 4:0] pending_rd;
+wire        mem_wr_next_fwd;   // EX_MEM_Reg's reg_wr_en input after its clear (forwarding)
 
 // A RAS-predicted jalr (see RAS.v) only needs the real EX-verified flush
 // when the prediction was actually wrong. A non-predicted jal/jalr
@@ -171,7 +172,7 @@ wire flush_early = fencei_flush ||
     (EX_pc_valid_out && EX_done && EX_is_j_out &&
      ((!EX_is_jalr && !pt) || EX_jalr_needs_flush)) ||
     (br_chk && cop[2:1] == 2'b11 && pt);
-wire redirect_flush = flush_early || (EX_cmp_eq ? fe1 : fe0) ||
+(* max_fanout = 48 *) wire redirect_flush = flush_early || (EX_cmp_eq ? fe1 : fe0) ||
                       (EX_cmp_lt ? fl1 : fl0) || (EX_cmp_ltu ? fu1 : fu0);
 
 `ifdef FWD_CHECK
@@ -193,7 +194,8 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
-wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
+wire pc_en, ID_en, ID_clear, EX_en, MEM_en, MEM_clear, WB_en, WB_clear;
+(* max_fanout = 48 *) wire EX_clear;   // clears every EX register on a flush
 wire ras_clear, ras_clear_nf;
 
 // redirect_flush | ras_predict_valid, with RAS's own redirect_flush gating
@@ -373,6 +375,7 @@ Exec m_EX(
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
     .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
     .MEM_en_i         (MEM_en), .MEM_rd_next_i    (buffer_valid ? pending_rd : EX_rd_out),
+    .MEM_wr_next_i    (mem_wr_next_fwd),
     .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
@@ -553,6 +556,8 @@ EX_MEM_Reg m_EX_pending(
 // EX_MEM_Reg's real input: the buffer's held content on a drain cycle
 // (PipelineCtrl.v's MEM_en only fires via "drain" when buffer_valid is set,
 // see PipelineCtrl.v), otherwise EX's live output exactly as before.
+assign mem_wr_next_fwd = ~MEM_clear & (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en);
+
 EX_MEM_Reg m_EX_MEM(
     .clk (clk), .rst_n (rst_n),
     .en    (MEM_en), .clear (MEM_clear),

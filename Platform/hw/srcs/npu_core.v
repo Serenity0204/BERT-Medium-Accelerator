@@ -141,9 +141,13 @@ module npu_core (
 
     // control pipeline: valid, first, last, sel[1:0], buf
     reg c1v, c1f, c1l, c1b; reg [1:0] c1s;
-    reg c2v, c2f, c2l, c2b; reg [1:0] c2s;
+    // c2v and c4f reach every multiplier input register and accumulator
+    // clear; they are replicated (max_fanout) so no copy drives the whole array.
+    (* max_fanout = 64 *) reg c2v;
+    reg c2f, c2l, c2b; reg [1:0] c2s;
     reg c3v, c3f, c3l;
-    reg c4v, c4f, c4l;
+    (* max_fanout = 64 *) reg c4f;
+    reg c4v, c4l;
     reg c5v, c5l;
     reg p_hold;
     wire final_now = (c5v && c5l) || p_hold;
