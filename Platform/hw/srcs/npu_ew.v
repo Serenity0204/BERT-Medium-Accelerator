@@ -128,6 +128,8 @@ module npu_ew (
     // slot-table read and the mask are not in front of the rounding.
     reg [4:0] e_r1, e_r2, e_ro;
     reg signed [31:0] k_r1, k_r2, k_ro;
+    // Output zero point and clamp bounds of S13, likewise read one stage early.
+    reg signed [31:0] z_zo, z_min, z_max;
     always @(posedge clk) begin
         e_r1 <= p_r1[sl[3]];
         e_r2 <= p_r2[sl[3]];
@@ -135,6 +137,9 @@ module npu_ew (
         k_r1 <= (32'sd1 <<< p_r1[sl[3]]) - 32'sd1;
         k_r2 <= (32'sd1 <<< p_r2[sl[3]]) - 32'sd1;
         k_ro <= (32'sd1 <<< p_ro[sl[10]]) - 32'sd1;
+        z_zo <= p_zo[sl[11]];
+        z_min <= p_min[sl[11]];
+        z_max <= p_max[sl[11]];
     end
     reg signed [31:0] raw2;
     reg signed [31:0] o_full, o_lo;
@@ -177,9 +182,9 @@ module npu_ew (
             // S11, S12, S13
             s11t[i] <= srdhm_finish(s10m[i]);
             s12q[i] <= rdbp_m(s11t[i], e_ro, k_ro);
-            o_full = s12q[i] + p_zo[sl[12]];
-            o_lo = o_full < p_min[sl[12]] ? p_min[sl[12]] : o_full;
-            s13o[i] <= (o_lo > p_max[sl[12]] ? p_max[sl[12]] : o_lo);
+            o_full = s12q[i] + z_zo;
+            o_lo = o_full < z_min ? z_min : o_full;
+            s13o[i] <= (o_lo > z_max ? z_max : o_lo);
         end
     end
 

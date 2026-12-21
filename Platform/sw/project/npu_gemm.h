@@ -14,7 +14,10 @@
 //                 bias[n] + sum_k (x[t][k] + x_offset) * (W[n][k] + w_offset),
 //                 multiplier, shift), act_min, act_max)
 // x rows start every x_stride bytes. W is either row-major [N][K] (w_stride
-// bytes per row) or, with w_kmajor, [K][N] (w_stride bytes per k).
+// bytes per row) or, with w_kmajor, [K][N] (w_stride bytes per k). With
+// w_kmajor and w_block != 0, W is stored per block of 16 output columns:
+// block j at w + j * w_block holds [K][16] (w_stride = 16, w 16-byte aligned),
+// and the NPU fetches runs of rows in single bursts.
 struct NpuGemm
 {
     const int8_t* x;
@@ -22,6 +25,7 @@ struct NpuGemm
     const int8_t* w;
     int w_stride;
     bool w_kmajor;
+    int w_block;
     const int32_t* bias;
     int8_t* out;
     int out_stride;
@@ -215,8 +219,12 @@ bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_str
 // X and row-major W rows of kfull bytes (word-aligned) and keeps only the set
 // columns: exact when x + x_offset is zero in every dropped column.
 // npu_kskip_off() ends recording or applying. All are queued commands.
+// With group_skip, each RUN also skips, per group of 16 X rows, the k where
+// x + x_offset is zero in all 16 rows (exact; the X rows must come from a
+// LOAD_X, i.e. not from a forwarding row job).
 void npu_kskip_record(bool clear);
-void npu_kskip_apply(int kfull);
+void npu_kskip_apply(int kfull, bool group_skip = false);
+void npu_group_skip_on();
 void npu_kskip_off();
 int npu_kskip_count();
 

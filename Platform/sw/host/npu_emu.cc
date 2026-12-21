@@ -70,7 +70,8 @@ namespace
     int x_K = -1;   // row length the X buffer holds (LOAD_X K, or 4 * words of a forwarding row job)
 
     // k-skip state (CFG 15)
-    bool sk_rec, sk_apply;
+    bool sk_rec, sk_apply, sk_gs;
+    bool x_from_load;   // the X buffer was written by a LOAD_X (group-skip bitmap valid)
     int sk_kfull, sk_blk;
     bool kmask[2048];
     int kmask_count;
@@ -85,6 +86,7 @@ namespace
             kmask_count = 0;
         }
         sk_apply = (v & 4) != 0;
+        sk_gs = (v & 8) != 0;
         sk_kfull = (v >> 16) & 0xFFF;
         sk_blk = 0;
     }
@@ -119,6 +121,7 @@ namespace
         }
         x_rows = rows;
         x_K = K;
+        x_from_load = true;
         g_npu_cycles += static_cast<uint64_t>(rows) * (((sk_apply ? sk_kfull : K) + 3) / 4);
     }
 
@@ -137,22 +140,25 @@ namespace
             if ((wb.w & 3) || (ws & 3)) { fprintf(stderr, "npu_emu: k-skip W must be aligned\n"); abort(); }
             kskip_index(K);
         }
-        if (sk_apply && getenv("NPU_EMU_GROUPSTAT") && buf == 0 && sk_blk == 0)
+        if (sk_gs && !x_from_load) { fprintf(stderr, "npu_emu: group skip without a LOAD_X\n"); abort(); }
+        // MAC cycles: per group of 16 rows, K (or with group skip the k where
+        // some row has x + x_offset != 0, at least one) plus a few cycles.
+        uint64_t mac = 0;
+        for (int g0 = 0; g0 < T; g0 += 16)
         {
-            // X columns (of the K' kept) that are all at -x_offset within each 16-row group
-            static long long full_k, group_k;
-            long long gk = 0;
-            for (int g0 = 0; g0 < T; g0 += 16)
+            int n = K;
+            if (sk_gs)
+            {
+                n = 0;
                 for (int k = 0; k < K; ++k)
                 {
                     bool any = false;
                     for (int t = g0; t < std::min(T, g0 + 16) && !any; ++t) any = xbuf[t * K + k] + xo != 0;
-                    gk += any;
+                    n += any;
                 }
-            full_k += static_cast<long long>((T + 15) / 16) * K;
-            group_k += gk;
-            fprintf(stderr, "ffn2 K'=%d: group MAC %lld vs %lld (total %lld / %lld = %.3f)\n", K, gk,
-                    static_cast<long long>((T + 15) / 16) * K, group_k, full_k, static_cast<double>(group_k) / full_k);
+                n = std::max(n, 1) + 4;
+            }
+            mac += static_cast<uint64_t>(n);
         }
         const int blk = sk_blk++;
         if (sk_rec && blk >= 128) { fprintf(stderr, "npu_emu: k-skip recording past 128 RUNs\n"); abort(); }
@@ -179,10 +185,28 @@ namespace
                 }
             }
         }
-        // k-major gather: one 4-beat burst per kept row, dropped rows scanned 4 per cycle.
-        const uint64_t load = wb.kmajor ? static_cast<uint64_t>(4) * K + (sk_apply ? (sk_kfull - K) / 4 : 0)
-                                        : static_cast<uint64_t>(16) * (sk_apply ? sk_kfull : K) / 4,
-                       mac = static_cast<uint64_t>((T + 15) / 16) * K;
+        // W load (board: about 5 cycles per AXI burst plus 1 per beat). k-major
+        // rows of 16 bytes: one burst per row, or with stride 16 (W stored per
+        // block) one per run of rows, a single dropped row between kept ones
+        // fetched too, at most 64 rows.
+        uint64_t load;
+        if (wb.kmajor && ws == 16)
+        {
+            int bursts = 0, rows = 0, n = 0;
+            for (int i = 0; i < K; ++i)
+            {
+                const int k = sk_apply ? kept_index[i] : i;
+                const int prev = i ? (sk_apply ? kept_index[i - 1] : i - 1) : -9;
+                const int step = k - prev;
+                if ((step == 1 || step == 2) && n + step <= 64) { n += step; rows += step; }
+                else { ++bursts; n = 1; ++rows; }
+            }
+            load = 5ull * bursts + 4ull * rows;
+        }
+        else if (wb.kmajor)
+            load = 9ull * K;
+        else
+            load = 16ull * (sk_apply ? sk_kfull : K) / 4 + 80;
         g_npu_cycles += std::max(load, mac);
     }
 
@@ -399,6 +423,7 @@ namespace
             for (int r = 0; r < rows; ++r) memcpy(xbuf + r * 4 * words, P(o + r * os), 4 * words);
             x_rows = rows;
             x_K = 4 * words;
+            x_from_load = false;
         }
     }
 } // namespace

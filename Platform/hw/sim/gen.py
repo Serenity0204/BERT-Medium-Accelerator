@@ -55,7 +55,8 @@ def quantize_multiplier(real):
 def cmd(f7, a, b):
     cmds.append((f7, a & 0xFFFFFFFF, b & 0xFFFFFFFF))
 
-def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True):
+def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0):
+    # blk: k-major W stored per 16-column block, block j at wa + j * blk (rows of 16 bytes, ws = 16)
     k4 = (K + 3) // 4
     tc = min(T, 128, (4096 // k4) * 16)
     for t0 in range(0, T, tc):
@@ -66,7 +67,7 @@ def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, 
             cmd(0x10, BASE + xa + t0 * xs, (tt << 16) | xs)
         nb = (N + 15) // 16
         def lw(j):
-            waddr = wa + (j * 16 if km else j * 16 * ws)
+            waddr = wa + (j * blk if blk else j * 16 if km else j * 16 * ws)
             cmd(0x20 | (j & 1) | (2 if km else 0), BASE + waddr, (BASE + ba + 64 * j) if ba is not None else 0)
         lw(0)
         if nb > 1:
@@ -186,6 +187,113 @@ if which in ("all", "skip", "netlist"):
     skip_test("gath2", 125, 64, 512, 32, frac_dead=0.9, kmajor=True)
 if which in ("all", "skip"):
     skip_test("gath_wide", 125, 32, 2048, 32, frac_dead=0.3, kmajor=True)
+def blocked(Wkn):
+    # [K][N] -> [N/16][K][16] (N padded to 16)
+    K, N = Wkn.shape
+    nb = (N + 15) // 16
+    P = np.zeros((K, nb * 16), dtype=np.int64)
+    P[:, :N] = Wkn
+    return np.ascontiguousarray(P.reshape(K, nb, 16).transpose(1, 0, 2))
+
+def gs_pattern(T, K, zero, frac_dead=0.3, frac_group=0.4):
+    # X with whole columns, per-group columns and single entries at `zero`, in runs
+    X = rng.integers(-128, 128, size=(T, K), dtype=np.int64)
+    kind = np.zeros(K, dtype=np.int64)
+    k = 0
+    while k < K:
+        n = int(rng.integers(1, 70))
+        kind[k:k + n] = rng.choice(3, p=[frac_dead, frac_group, 1 - frac_dead - frac_group])
+        k += n
+    for k in range(K):
+        if kind[k] == 0:
+            X[:, k] = zero
+        elif kind[k] == 1:
+            for g0 in range(0, T, 16):
+                if rng.random() < 0.6:
+                    X[g0:g0 + 16, k] = zero
+                else:
+                    sel = rng.random(min(16, T - g0)) < 0.7
+                    X[g0:g0 + 16, k][sel] = zero
+        else:
+            X[rng.random(T) < 0.2, k] = zero
+    # the last group's tail columns dead, so its last k/4 word is often empty
+    X[(T - 1) // 16 * 16:, K - 5:] = zero
+    return X
+
+def gs_test(name, T, K, N, xoff, km=False, blkw=False):
+    # plain GEMM with per-group k-skipping (bit 3), X from gs_pattern
+    X = gs_pattern(T, K, max(-128, min(127, -xoff)))
+    xa = alloc(X.size, skew=1)
+    mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
+    if km:
+        Wkn = rng.integers(-128, 128, size=(K, N), dtype=np.int64)
+        Wm = blocked(Wkn) if blkw else Wkn
+        wa = alloc(Wm.size)
+        mem[wa:wa + Wm.size] = Wm.astype(np.int8).view(np.uint8).ravel()
+        Wn = Wkn.T
+        ws = 16 if blkw else N
+    else:
+        Wn = rng.integers(-128, 128, size=(N + 16, K), dtype=np.int64)
+        wa = alloc(Wn.size)
+        mem[wa:wa + Wn.size] = Wn.astype(np.int8).view(np.uint8).ravel()
+        Wn = Wn[:N]
+        ws = K
+    B = rng.integers(-20000, 20000, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    ba = alloc(4 * B.size)
+    mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
+    oa = alloc(T * N + 8)
+    woff = -9
+    mult, shift = quantize_multiplier(0.0007)
+    acc = (X + xoff) @ (Wn + woff).T + B[:N]
+    Z = np.array([[min(max(mbqm(int(acc[t, n]), mult, shift) + 4, -128), 127) for n in range(N)] for t in range(T)])
+    cmd(0x00, 0x8, 15)
+    gemm(T, K, N, xa, K, wa, ws, km, ba, oa, N, xoff, woff, mult, shift, 4, -128, 127, blk=(K * 16 if blkw else 0))
+    cmd(0x00, 0, 15)
+    checks.append((oa, Z, N, name))
+
+def gs_skip_test(name, T, N1, N2, gs=True):
+    # FFN-like chain: GEMM A copies X1 (identity W, out = X1) recording the
+    # k-mask (dead value -128); GEMM B gathers W2 stored per 16-column block
+    # (merged bursts) and skips per group.
+    X1 = gs_pattern(T, N1, -128)
+    X1[:, rng.random(N1) < 0.05] = -128
+    xa = alloc(X1.size)
+    mem[xa:xa + X1.size] = X1.astype(np.int8).view(np.uint8).ravel()
+    W1 = np.eye(N1, dtype=np.int64)
+    w1 = alloc(W1.size)
+    mem[w1:w1 + W1.size] = W1.astype(np.int8).view(np.uint8).ravel()
+    ya = alloc(T * N1, align=32)
+    cmd(0x00, 0x3, 15)
+    gemm(T, N1, N1, xa, N1, w1, N1, False, None, ya, N1, -128, 0, 1 << 30, 1, 128, -128, 127)
+    checks.append((ya, X1.copy(), N1, name + "_a"))
+    keep = (X1 != -128).any(axis=0)
+    kp = int(keep.sum())
+    assert 0 < kp < N1
+    W2 = rng.integers(-128, 128, size=(N1, N2), dtype=np.int64)    # [k][n]
+    Wb = blocked(W2)
+    w2 = alloc(Wb.size)
+    mem[w2:w2 + Wb.size] = Wb.astype(np.int8).view(np.uint8).ravel()
+    B2 = rng.integers(-20000, 20000, size=((N2 + 15) // 16 * 16,), dtype=np.int64)
+    b2 = alloc(4 * B2.size); mem[b2:b2 + 4 * B2.size] = B2.astype(np.int32).view(np.uint8)
+    oa = alloc(T * N2 + 8)
+    m2, s2 = quantize_multiplier(0.0009)
+    acc2 = (X1 + 128) @ (W2 - 3) + B2[:N2]
+    Z = np.array([[min(max(mbqm(int(acc2[t, n]), m2, s2) - 5, -128), 127) for n in range(N2)] for t in range(T)])
+    cmd(0x00, (0xC if gs else 0x4) | (N1 << 16), 15)
+    gemm(T, kp, N2, ya, N1, w2, 16, True, b2, oa, N2, 128, -3, m2, s2, -5, -128, 127, blk=N1 * 16)
+    cmd(0x00, 0, 15)
+    checks.append((oa, Z, N2, name + f"_b(k'={kp}/{N1})"))
+
+if which in ("gs", "netlist"):
+    gs_test("gs_row", 125, 301, 40, 7)
+    gs_test("gs_km_blk", 125, 258, 36, -128, km=True, blkw=True)
+    gs_skip_test("gs_skip", 125, 512, 48)
+if which == "gs":
+    gs_test("gs_chunk", 150, 130, 20, 128)
+    gs_test("gs_km", 37, 64, 32, -5, km=True)
+    gs_test("gs_xoff_out", 20, 33, 16, 200)
+    gs_skip_test("merge_only", 125, 320, 32, gs=False)
+    gs_skip_test("gs_skip_wide", 125, 1024, 16)
 if which in ("all", "xupper", "netlist"):
     # 8 groups x 275 words: X buffer words above 2048
     test("x_upper", 125, 1100, 16, xoff=-3, real=0.0004, zp=2, xskew=1)

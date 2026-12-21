@@ -7,6 +7,7 @@
 #ifdef NPU_HOST_EMU
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 extern "C" unsigned long long npu_emu_cycles_ull(void);
 #endif
 
@@ -904,6 +905,7 @@ namespace
         bool degenerate, cls_only;
         bool ffn_skip;   // FFN1's output zero point cancels FFN2's input offset
         bool f2_kmajor;  // FFN2's weights are stored [K][N]: the NPU fetches only the kept k
+        const int8_t* w2b;   // FFN2's weights per 16-column block [N/16][K][16], or null
         int index;
         // Pre-softmax value per (mask value, score), both + 128, and its range per mask value.
         int8_t* pre;
@@ -911,6 +913,30 @@ namespace
         bool pmono[256];   // pre row of this mask value is non-decreasing in the score
     };
     LayerData* g_layers[kMaxLayers];
+
+    // FFN2 weights re-laid out at prepare time from [K][N] to [N/16][K][16]:
+    // one block's kept rows are then runs of contiguous 16-byte rows, which
+    // the NPU fetches in single bursts. Filled once per source tensor.
+    constexpr int kBlockedLayers = 8;
+    alignas(4096) int8_t g_w2_blocked[kBlockedLayers][kFfn * kWidth];
+    const int8_t* g_w2_source[kBlockedLayers];
+
+    const int8_t* BlockedW2(const int8_t* w)
+    {
+        int slot = 0;
+        while (slot < kBlockedLayers && g_w2_source[slot] && g_w2_source[slot] != w) ++slot;
+        if (slot == kBlockedLayers) return nullptr;
+        int8_t* dst = g_w2_blocked[slot];
+        if (g_w2_source[slot] != w)
+        {
+            for (int j = 0; j < kWidth / 16; ++j)
+                for (int k = 0; k < kFfn; ++k)
+                    memcpy(dst + (j * kFfn + k) * 16, w + k * kWidth + 16 * j, 16);
+            g_w2_source[slot] = w;
+            npu_cache_clean();
+        }
+        return dst;
+    }
     int g_layer_count;
     bool g_eval_since_prepare;   // an Eval ran after the last LayerPrepare
 
@@ -1355,6 +1381,7 @@ namespace
         L.cls_only = options["cls_only"].AsInt32() != 0;
         L.ffn_skip = L.fc[4].output_offset == -L.fc[5].input_offset;
         L.f2_kmajor = options["f2_kmajor"].AsInt32() != 0;
+        L.w2b = L.f2_kmajor ? BlockedW2(GetTensorData<int8_t>(GetEvalInput(ctx, node, 18))) : nullptr;
         {
             const TfLiteEvalTensor* w2 = GetEvalInput(ctx, node, 18);
             TF_LITE_ENSURE(ctx, w2->dims->size == 2 &&
@@ -1493,16 +1520,30 @@ namespace
             kept = npu_kskip_count();
         }
         PHASE(10);
+        // FFN2 also skips, per group of 16 rows, the k where x + x_offset is
+        // zero in all 16 rows (exact for any X; its X rows come from a LOAD_X).
         const int w2s = L.f2_kmajor ? kWidth : kFfn;
+        auto ffn2_gemm = [&](int K) {
+            NpuGemm g = Gemm(fc[5], ffn1, kFfn, W(18), w2s, L.f2_kmajor, B(19), ffn2, kWidth, R, K, kWidth);
+            if (L.w2b)
+            {
+                g.w = L.w2b;
+                g.w_stride = 16;
+                g.w_block = kFfn * 16;
+            }
+            return g;
+        };
         if (kept > 0 && kept < kFfn)
         {
-            npu_kskip_apply(kFfn);
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[5], ffn1, kFfn, W(18), w2s, L.f2_kmajor, B(19), ffn2, kWidth, R, kept, kWidth)));
+            npu_kskip_apply(kFfn, true);
+            TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kept)));
             npu_kskip_off();
         }
         else
         {
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[5], ffn1, kFfn, W(18), w2s, L.f2_kmajor, B(19), ffn2, kWidth, R, kFfn, kWidth)));
+            npu_group_skip_on();
+            TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kFfn)));
+            npu_kskip_off();
         }
         // LayerNorm 2 tables, while FFN2 runs (no row job is queued).
         LoadLn(L.ln2);

@@ -85,7 +85,7 @@ module dcache_pro(
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
     (* max_fanout = 40 *) reg [8:0]cache_idx_i;
-    reg [2:0]cache_ofs_i; 
+    (* max_fanout = 24 *) reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
     reg [255:0]cache_mem_data_i;
@@ -216,7 +216,7 @@ module dcache_pro(
     // value). The cache-input select below uses it instead of decoding cs,
     // which took a LUT level plus a high-fanout net in front of the tag RAM
     // address on the hit -> write-enable and hit -> load-data paths.
-    reg idle_r;
+    (* max_fanout = 32 *) reg idle_r;
     always@(posedge clk or negedge rst_n)begin
         if(!rst_n)
             idle_r <= 1'b1;
@@ -465,11 +465,16 @@ module dcache_pro(
     // from IDLE: stays IDLE / goes to WM or RM (held) / goes to CL_SCAN (walk)
     wire idle_stay = ~idl_c & (idl_f ? ~dmatch : (invalidate_i | ~comp_mode | match0 | match1));
     wire idle_held = ~idl_c & ~(idl_f ? ~dmatch : (invalidate_i | ~comp_mode | match0 | match1));
-    wire [1:0] wr_dty_f = idle_r ? {match1 & ~idl_f & (invalidate_i | cpu_req_wr),
-                                    match0 & ~idl_f & (invalidate_i | cpu_req_wr)} : wr_dty_x;
-    wire [1:0] wr_vld_f = idle_r ? {match1 & (idl_f ? flush_i & ~dty_1 : invalidate_i),
-                                    match0 & (idl_f ? flush_i & ~dty_0 : invalidate_i)} : wr_vld_x;
-    wire do_lru_f = idle_r ? (~idl_f & ~invalidate_i & comp_mode & (match0 | match1)) : do_lru_x;
+    wire teq0 = tag_i == tag_0, teq1 = tag_i == tag_1;   // match = vld & teq
+    wire e_dty = idle_r & ~idl_f & (invalidate_i | cpu_req_wr);
+    wire e_inv = idle_r & ~idl_f & invalidate_i;
+    wire e_fl0 = idle_r & idl_f & flush_i & ~dty_0, e_fl1 = idle_r & idl_f & flush_i & ~dty_1;
+    wire e_lru = idle_r & ~idl_f & ~invalidate_i & comp_mode;
+    wire [1:0] wr_dty_f = {(teq1 & vld_1 & e_dty) | (~idle_r & wr_dty_x[1]),
+                           (teq0 & vld_0 & e_dty) | (~idle_r & wr_dty_x[0])};
+    wire [1:0] wr_vld_f = {(teq1 & vld_1 & (e_inv | e_fl1)) | (~idle_r & wr_vld_x[1]),
+                           (teq0 & vld_0 & (e_inv | e_fl0)) | (~idle_r & wr_vld_x[0])};
+    wire do_lru_f = ((teq0 & vld_0) | (teq1 & vld_1)) & e_lru | (~idle_r & do_lru_x);
     wire dty_i_f  = idle_r ? (~invalidate_i & cpu_req_wr) : dty_i_x;   // matters only when wr_dty_f != 0
     wire vld_i_f  = idle_r ? 1'b0 : vld_i_x;
     wire idle_n   = idle_r ? idle_stay : (ns_x == IDLE);
@@ -485,6 +490,8 @@ module dcache_pro(
             wr_dty_f != wr_dty || wr_vld_f != wr_vld || do_lru_f != do_lru ||
             (wr_dty_f != 2'b00 && dty_i_f != dty_i) || (wr_vld_f != 2'b00 && vld_i_f != vld_i))
             $display("DCACHE_FAST_MISMATCH t=%0t cs=%0d", $time, cs);
+        if (!idle_r && (held_r || walk_r) && alt_r != alt_idx)
+            $display("DCACHE_ALT_MISMATCH t=%0t cs=%0d", $time, cs);
     end
 `endif
 
@@ -502,6 +509,17 @@ module dcache_pro(
 	// other state, EXC or CL_DONE, gets zeros as before). The non-idle
 	// choice depends only on registers and settles in parallel.
 	wire [8:0] alt_idx = held_r ? hold_idx_i : walk_r ? walk_idx : 9'd0;
+	// The same index as one register (95 MHz): loaded with the next walk
+	// index when the next state is a walk state, else with the next hold
+	// index. walk_n does not depend on the tag compare. It differs from
+	// alt_idx only in CL_DONE (0 there), which writes no RAM.
+	reg [8:0] alt_r;
+	wire [8:0] walk_idx_next = (cs == IDLE) ? 9'd0 :
+	                           (cs == CL_SCAN && !(walk_dty0 | walk_dty1)) ? walk_idx + 9'd1 : walk_idx;
+	wire [8:0] hold_idx_next = (cs == IDLE) ? idx_i : hold_idx_i;
+	always @(posedge clk or negedge rst_n)
+		if (!rst_n) alt_r <= 9'd0;
+		else alt_r <= walk_n ? walk_idx_next : hold_idx_next;
 	wire [17:0] alt_tag = held_r ? hold_tag_i : walk_r ? walk_tag : 18'd0;
 `ifndef SYNTHESIS
 	always @(posedge clk) if (rst_n && (cpu_idx_sel_i ? cpu_idx_slow_i : cpu_idx_fast_i) !== idx_i)
@@ -514,7 +532,7 @@ module dcache_pro(
 			cache_idx_i = cpu_idx_sel_i ? cpu_idx_slow_i : cpu_idx_fast_i;end
 		else begin
 			cache_tag_i = alt_tag;
-			cache_idx_i = alt_idx;end
+			cache_idx_i = alt_r;end
 		if(idle_r)begin
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;

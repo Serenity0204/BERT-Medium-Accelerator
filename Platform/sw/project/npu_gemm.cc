@@ -79,6 +79,7 @@ bool npu_gemm_supported(const NpuGemm& g)
     if (g.shift < -31 || g.shift > 30 || g.multiplier < 0) return false;
     if (g.bias && (addr(g.bias) & 3)) return false;
     if (g.w_kmajor && ((addr(g.w) & 3) || (g.w_stride & 3))) return false;
+    if (g.w_block && (!g.w_kmajor || (addr(g.w) & 15) || g.w_stride != 16 || (g.w_block & 15))) return false;
     return true;
 }
 
@@ -134,7 +135,9 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
 
         const uint32_t out = addr(g.out + t0 * g.out_stride);
         auto issue_load = [&](int j) {
-            const uint32_t w = g.w_kmajor ? addr(g.w + 16 * j) : addr(g.w + 16 * j * g.w_stride);
+            const uint32_t w = g.w_block    ? addr(g.w + j * g.w_block)
+                               : g.w_kmajor ? addr(g.w + 16 * j)
+                                            : addr(g.w + 16 * j * g.w_stride);
             load_w(j, g.w_kmajor, w, g.bias ? addr(g.bias + 16 * j) : 0);
         };
         issue_load(0);
@@ -151,7 +154,11 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
 uint32_t npu_wait_flags() { return npu_op<0x40>(0, 0); }
 
 void npu_kskip_record(bool clear) { cfg(kCfgKSkip, clear ? 3u : 1u); }
-void npu_kskip_apply(int kfull) { cfg(kCfgKSkip, 4u | (static_cast<uint32_t>(kfull) << 16)); }
+void npu_kskip_apply(int kfull, bool group_skip)
+{
+    cfg(kCfgKSkip, 4u | (group_skip ? 8u : 0u) | (static_cast<uint32_t>(kfull) << 16));
+}
+void npu_group_skip_on() { cfg(kCfgKSkip, 8u); }
 void npu_kskip_off() { cfg(kCfgKSkip, 0u); }
 int npu_kskip_count() { return static_cast<int>(npu_op<0x58>(0, 0) & 0xFFF); }
 

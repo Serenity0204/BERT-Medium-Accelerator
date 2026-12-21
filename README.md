@@ -17,32 +17,32 @@ Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 90 MHz (WNS +0.114 ns, WHS +0.007 ns).
+All 5 public cases pass. Timing is met at 90 MHz (WNS +0.102 ns, WHS +0.006 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 132 ms** (661 ms for all 5; 122 to 141 ms per sample, 11.9M cycles on average at 90 MHz) |
+| This design | **about 124 ms** (619 ms for all 5; 119 to 129 ms per sample, 11.1M cycles on average at 90 MHz) |
 
-The time per sample depends on the input, because the number of FFN2 columns that the k-skip drops differs.
+The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
 Cycles per inference, measured on the board with the phase profiler (`APP_DEFINES=-DBERT_PHASE_PROF=1`, average of the 5 cases):
 
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
-| FFN1 | 4.01M | At the MAC limit: 7 × 125 × 512 × 2048 MAC / 256 per cycle, plus one row in the last layer |
-| FFN2 | 2.22M | k-skip; would be 4.1M without it |
-| LN2 (ADD+LayerNorm) | 0.74M | |
-| LN1 (ADD+LayerNorm) | 0.73M | |
-| V projection, degenerate layers | 0.82M | 6 layers, at the MAC limit |
-| QKV, real-attention layers | 0.81M | 2 layers, at the MAC limit |
-| P·V and output FC, degenerate layers | 0.62M | One row each, limited by the NPU's 32-bit AXI port |
-| context and output FC, real-attention layers | 0.48M | |
-| softmax | 0.43M | 2 layers × 8 heads × 125 rows |
+| FFN1 | 4.02M | At the MAC limit: 7 × 125 × 512 × 2048 MAC / 256 per cycle, plus one row in the last layer |
+| FFN2 | 1.70M | k-skip, per-group k-skip and merged W bursts; 2.44M with the k-skip alone, 4.1M without any skip |
+| LN2 (ADD+LayerNorm) | 0.76M | |
+| LN1 (ADD+LayerNorm) | 0.74M | |
+| V projection, degenerate layers | 0.83M | 6 layers, at the MAC limit |
+| QKV, real-attention layers | 0.82M | 2 layers, at the MAC limit |
+| P·V and output FC, degenerate layers | 0.65M | One row each, limited by the NPU's 32-bit AXI port |
+| context and output FC, real-attention layers | 0.50M | |
+| softmax | 0.44M | 2 layers × 8 heads × 125 rows |
 | attention scores | 0.20M | |
 | Prepare tables and other per-layer work | 0.10M | |
-| Embedding (`BertEmbedInt8`) | 0.22M | |
-| Remaining builtins (pooler, classifier, mask) | 0.15M | |
+| Embedding (`BertEmbedInt8`) | 0.21M | |
+| Remaining builtins (pooler, classifier, mask) | 0.16M | |
 
 The profiler waits for the NPU at each phase boundary, so its total is a little higher than a normal run.
 
@@ -78,6 +78,7 @@ The fused kernels are in `Platform/sw/project/bert_fusions.cc`. Each step uses t
 ### Custom memory layout
 
 - **FFN2 weights (W2) are stored k-major.** In the `.tflite`, each layer's [512][2048] W2 tensor is stored transposed, as [2048][512]. This lets the NPU skip a whole input channel by not reading its weight row (see k-skip below). The `f2_kmajor` option on `BertLayerInt8` records the layout.
+- **At run time, W2 is re-laid out per 16-column block.** Prepare copies each layer's k-major W2 into a static buffer as [32][2048][16] (`g_w2_blocked` in `bert_fusions.cc`, 1 MB per layer, 8 MB in all). One block's rows are then contiguous 16-byte rows, so the NPU reads a run of kept rows in one burst instead of one burst per row.
 - All other tensors keep the normal TFLM layout in DDR. The NPU reads X rows (tokens) and W rows (output channels) directly from there.
 - The NPU's X buffer holds up to 128 tokens of up to 2048 bytes (4 banks × 4096 words). Each W buffer holds 16 output channels (K ≤ 2048) plus 16 INT32 biases, and the two W buffers are double-buffered.
 - Row-unit jobs (ADD, LayerNorm, softmax) take rows of up to 512 bytes. ADD and LayerNorm rows are 4-byte aligned; softmax rows (125 bytes) may be unaligned.
@@ -95,6 +96,7 @@ These tables are built once, in each operator's Prepare. None of them depends on
   - the `exp` and accumulation tables of `reference_ops::Softmax`;
   - a flag that is set when every `pre` table is non-decreasing (monotone softmax, below).
 - **Degenerate attention:** a layer is marked degenerate when the score rescale maps every INT8 score to the same value. Every softmax row of such a layer is then the same constant row. This is decided from the quantization parameters alone.
+- **FFN2 weights:** the per-block copy of W2 described above (done once per weight tensor; a later Prepare of the same model reuses it).
 - **TANH, and SUB or MUL with a constant 1-element operand:** a 256-entry lookup table per operator (`tflm_patches/.../sub.cc`, `mul.cc`, `tanh.cc`).
 
 ## Hardware
@@ -106,7 +108,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 
 | Unit | File | Role |
 |---|---|---|
-| Loader | `npu_loader.v` | Burst DMA from DDR into the X and W buffers, with an optional bias row and k-mask gather |
+| Loader | `npu_loader.v` | Burst DMA from DDR into the X and W buffers, with an optional bias row, k-mask gather, merged bursts for contiguous W rows, and the per-group skip bits of each X load |
 | Core | `npu_core.v` | 16 × 16 INT8 MAC array (256 MAC/cycle) with TFLM-exact requantization |
 | K-mask | `npu_kmask.v` | Records which FFN1 outputs are non-zero, for the FFN2 k-skip |
 | Writer | `npu_writer.v` | Writes INT8 output rows of any length and alignment back to DDR |
@@ -120,6 +122,8 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 16 array uses 184 of the 240 DSPs. |
 | Double-buffered W | The loader fills one W buffer while the array reads the other. |
 | Exact FFN2 k-skip | An FFN1 output channel that is at the zero point for every token (clamped by the fused activation) adds nothing to FFN2. The k-mask records these channels while FFN1 runs, for each input. FFN2 then drops those columns of X and fetches only the kept rows of the k-major W2. The result is exact for any input. |
+| Per-group k-skip (FFN2) | While X loads, the loader marks for each group of 16 tokens which k have a nonzero x + x_offset in some token of the group. FFN2's RUN then runs each group only over its marked k. The offset correction uses the number of k actually run, so the result stays exact. About half of FFN2's MACs are skipped. |
+| Merged W bursts | A k-major W block stored with 16-byte rows (the per-block W2 copy) is fetched in bursts of up to 64 rows. With k-skip, a single dropped row between kept rows is fetched and discarded, and longer gaps start a new burst. The board's AXI path costs about 5 cycles per burst plus 1 per beat, so this roughly halves FFN2's W load time. |
 | ADD+LayerNorm fusion | The residual ADD runs inside the LayerNorm job. The sum stays in the row buffer and is never written to DDR. |
 | LayerNorm reuse | When a row has the same variance (and mean) as the previous row, the gain (and offset) step is skipped. |
 | Monotone softmax | When the `pre` tables are monotone, the row maximum is collected while the row loads, so the separate max pass is not needed. The output row is written back while the next row is computed. |
@@ -152,6 +156,7 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_loader.v`, read requests: the next row address for a step of 1 and of 4 is added in parallel with the k-mask lookup, which then picks one. The last-burst flag is `remaining <= 256 && remaining <= to_page`, which equals `ar_word + burst == row_words` because the burst is the smallest of the three.
 - `npu_ew.v`, `npu_row.v`: the EW result FIFO also stores each word's byte sum, computed when the word is written. The row unit adds that sum to its row sums instead of adding the bytes after the FIFO read.
 - `npu_core.v`: the multiplier-input valid and accumulator clear are replicated (`max_fanout`); each drove the whole 16×16 array.
+- `npu_ew.v`: the output zero point and clamp bounds are read from the slot table one stage early (like the rounding parameters), so the last stage no longer starts with a table lookup.
 - `npu_row.v`, LayerNorm: each binary-search step for the mean and variance index takes two cycles (the threshold is registered, then compared). This adds 16 cycles per row, about 0.3% of an inference.
 
 ## Software
@@ -192,6 +197,7 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `dcache_pro.v`, `MEM.v`: the cache RAM index is selected in one step from the two registered addresses (the EX/MEM register and the MMU) and MEM's registered select, instead of through MEM's mux and then the cache's own. The held-miss and `fence.i` walk index is chosen in parallel.
 - `dcache_pro.v`: the registered state flags and the dirty, valid and LRU RAM writes come from forms in which the two way-match signals are the last inputs: in IDLE, explicit expressions; in the other states, a copy of the state machine without its IDLE branch, so it has no path from the tag compare. The original blocks still drive the state register and the other outputs, and a simulation-only check compares both forms every cycle.
 - `dcache_pro.v`: a miss write-back takes its victim way from the LRU bit registered a cycle earlier. WM is entered only from IDLE on the same set, and nothing writes that set's LRU bit in between.
+- `dcache_pro.v`: the held-miss and `fence.i` walk index is one register (`alt_r`), loaded with the next walk index when the next state is a walk state and with the next hold index otherwise, so the state flags no longer select it in front of the tag RAM address. A simulation-only check compares it with the old select. The IDLE dirty, valid and LRU write enables are the tag-equal and valid bits ANDed with terms that do not depend on the tag compare.
 - `Exec.v`, `Backend_top.v`: the registered MEM forwarding match also includes the MEM register's write enable (its next value), so each forwarding mux is one 6-input function. The flush and EX clear nets are replicated (`max_fanout`), as is MEM's address select.
 
 ### Linker script
@@ -200,7 +206,7 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 
 ## Verification
 
-- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency.
+- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency [group]]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency. The `gs` group (run separately, as the testbench memory is full) covers the per-group k-skip and merged W bursts: X with whole, per-group and single dead columns, partial last groups, T over 128, K not a multiple of 4, an x_offset with no INT8 zero, and an FFN-like record → gather → group-skip chain.
 - **Netlist simulation:** `Platform/hw/sim/netlist.sh` runs the same testbench on Vivado's synthesized netlist. It catches Verilog that simulates and synthesizes differently.
 - **Divider and ALU:** random tests against the RISC-V rules (divider, 40 000 cases with all corner operands) and against the previous ALU (2 million cases).
 - **CPU pipeline:** during development, the whole CPU (with its AXI bridges, a memory model with random latency and a UART model) runs a test program of branches, calls, loads and stores of every width, multiplies and divides. Its register-writeback trace is compared with the trace of the CPU before the timing changes, and its UART output with the same program compiled for the host. Simulation-only checks also compare the registered forwarding selects, the branch flush and the cache index against their direct forms every cycle.
