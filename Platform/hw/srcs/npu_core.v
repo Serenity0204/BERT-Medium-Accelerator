@@ -105,8 +105,12 @@ module npu_core (
 );
     // ---------------- operand buffers ----------------
     // X: bank k%4, word grp + k/4, lane r%16 (16 tokens per group).
-    reg [11:0] xr_addr;
-    reg [8:0] wr_addr;
+    // Read addresses. Each bank has its own copy of the address register: one
+    // register driving block RAMs all over the chip was a routing-only
+    // critical path (95 MHz). dont_touch keeps synthesis from merging them.
+    wire issue;                 // see the sequencer
+    wire [11:0] xr_next;
+    wire [8:0] wr_next;
     wire [127:0] x_rd [0:3];
     wire [127:0] xb_rd [0:3];   // big buffer
     wire [127:0] xs_rd [0:3];   // small buffer: 8 groups x 128 words
@@ -125,22 +129,30 @@ module npu_core (
         for (gb = 0; gb < 4; gb = gb + 1) begin : xbank
             // the drain's two columns are sub-banks {p[0], 0} and {p[0], 1}
             wire dx_sel = gb / 2 == rec_pair[0];
+            (* dont_touch = "true" *) reg [11:0] ra;
+            (* dont_touch = "true" *) reg [9:0] ra_small;
+            always @(posedge clk) if (issue) begin
+                ra <= xr_next;
+                ra_small <= xr_next[9:0];
+            end
             npu_ram #(.NB(16), .DEPTH(4096), .AW(12)) ram (
                 .clk(clk), .we(dx_v ? (dx_sel ? dx_lane : 16'd0) : x_we[16*gb +: 16]),
                 .waddr(dx_v ? dx_word : x_waddr[12*gb +: 12]),
-                .wdata({16{bx_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr), .rdata(xb_rd[gb])
+                .wdata({16{bx_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(ra), .rdata(xb_rd[gb])
             );
             npu_ram #(.NB(16), .DEPTH(1024), .AW(10)) small_ram (
                 .clk(clk), .we(xs_we), .waddr(xs_waddr),
-                .wdata({16{xs_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr[9:0]), .rdata(xs_rd[gb])
+                .wdata({16{xs_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(ra_small), .rdata(xs_rd[gb])
             );
             assign x_rd[gb] = ffx ? xs_rd[gb] : xb_rd[gb];
         end
         for (gw = 0; gw < 8; gw = gw + 1) begin : wbank
+            (* dont_touch = "true" *) reg [8:0] ra;
+            always @(posedge clk) if (issue) ra <= wr_next;
             npu_ram #(.NB(16), .DEPTH(512), .AW(9)) ram (
                 .clk(clk), .we((w_sel == gw / 4) ? w_we[16*(gw%4) +: 16] : 16'd0),
                 .waddr(w_waddr[9*(gw%4) +: 9]), .wdata(w_wdata[128*(gw%4) +: 128]),
-                .re(1'b1), .raddr(wr_addr), .rdata(w_rd[gw])
+                .re(1'b1), .raddr(ra), .rdata(w_rd[gw])
             );
         end
     endgenerate
@@ -179,7 +191,7 @@ module npu_core (
     // fans out to all 32 words). They land one cycle later, long before a RUN
     // can read them (wready is set after the loader goes idle).
     reg b_clear, b_we, b_sel, b_csel;
-    reg [3:0] b_idx;
+    (* max_fanout = 64 *) reg [3:0] b_idx;
     reg [31:0] b_data;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -264,7 +276,9 @@ module npu_core (
     wire head_lo = gsq_head[3:0] != 4'd0;
 
     wire issue_n = run && !r_gs && !(k == 12'd0 && cap_pending);
-    wire issue = issue_n || issue_gs;
+    assign issue = issue_n || issue_gs;
+    assign xr_next = xbase + (r_gs ? {3'b0, cur_w} : {2'b0, k[11:2]});
+    assign wr_next = r_gs ? cur_w : k[10:2];
     // Without group skip k is even, lane 0 runs k and lane 1 runs k + 1; the
     // last issue of an odd K has no lane 1.
     reg [10:0] k_end;              // (K - 1) / 2
@@ -342,8 +356,6 @@ module npu_core (
                 c1s <= r_gs ? cur_lsb : {k[1], 1'b0};
                 c1s1 <= r_gs ? cur_lsb1 : {k[1], 1'b1};
                 c1b <= rbuf;
-                xr_addr <= xbase + (r_gs ? {3'b0, cur_w} : {2'b0, k[11:2]});
-                wr_addr <= r_gs ? cur_w : k[10:2];
                 tcnt <= cnt_now;
                 gfirst <= k_last;
                 if (k_last) begin
@@ -546,10 +558,15 @@ module npu_core (
     // |S| * x_off * w_off per tile (|S| = K without group skip). x_off and
     // w_off change only while the core is idle; pend_cnt is set at the last
     // issue of a tile, at least seven cycles before the tile is captured.
+    // The offsets are registered first: configuration -> multiplier -> DSP
+    // input was one long path (95 MHz).
+    reg signed [9:0] xo_q, wo_q;
     reg signed [19:0] xw;
     reg signed [31:0] kxw_p, kxw_sh;
     always @(posedge clk) begin
-        xw <= x_off * w_off;
+        xo_q <= x_off;
+        wo_q <= w_off;
+        xw <= xo_q * wo_q;
         kxw_p <= $signed({1'b0, pend_cnt}) * xw;
         if (capture) kxw_sh <= kxw_p;
     end

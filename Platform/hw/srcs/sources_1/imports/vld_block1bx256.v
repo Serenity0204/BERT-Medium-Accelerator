@@ -19,7 +19,8 @@ module vld_block1bx256(
     input invalidate, 
     input write,
     input vld_i,
-    input [7:0] index,
+    input [7:0] index,      // written set
+    input [7:0] rindex,     // read set
     output vld_o
 );
     
@@ -35,6 +36,6 @@ module vld_block1bx256(
         end
     end
 
-    assign vld_o = valid_array[index];
+    assign vld_o = valid_array[rindex];
 
 endmodule

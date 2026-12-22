@@ -11,7 +11,9 @@ module Fetch_ctrl(
 	input        ibuf_almost_full_i, 
     output       ibuf_push_o, 
 	output       ibuf_flush_o,
-    input        ibus_hit_i, 
+    input        adv_rom_i,      // see I_bus.v
+	input        adv_gate_i, 
+	input        adv_match_i, 
 	input        ibus_ready_i, 
 	input        inst_valid_i, 
     output       ibus_fetch_vld_o, 
@@ -22,8 +24,11 @@ module Fetch_ctrl(
 );
     reg [31:0] pc_reg;
 
-    wire normal_advance = ibus_hit_i && ibus_ready_i && !ibuf_almost_full_i;
-    wire pc_en = redirect_valid_i || normal_advance;
+    // redirect || (ibus hit && ready && !almost_full), the I-cache tag
+    // compare (adv_match_i) joining at the last gate
+    (* keep = "true" *) wire pc_en_early = redirect_valid_i || (adv_rom_i && !ibuf_almost_full_i);
+    (* keep = "true" *) wire pc_en_gate  = adv_gate_i && !ibuf_almost_full_i;
+    wire pc_en = pc_en_early || (pc_en_gate && adv_match_i);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) pc_reg <= 32'h0000_0000;

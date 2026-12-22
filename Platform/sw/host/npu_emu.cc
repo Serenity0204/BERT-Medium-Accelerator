@@ -393,6 +393,12 @@ namespace
     int32_t exp0[256], accum[256];
     uint32_t err_flags;
 
+    // ---- fast LayerNorm path (tables 10 and 11), modelled with the hardware's formulas ----
+    uint32_t lf[16], lf_sb[128];
+    uint32_t lf_written;       // table 10 entries written so far
+    uint64_t lf_sb_written[2];
+    bool lf_stale;             // EW slots 0..5 changed since entry 15 was written
+
     void table(int sel, int idx, uint32_t v)
     {
         switch (sel)
@@ -407,6 +413,15 @@ namespace
         case 9: a_off[idx & 127] = v & 0xFFFFFF; break;
         case 7: exp0[idx & 255] = static_cast<int32_t>(v); break;
         case 8: accum[idx & 255] = static_cast<int32_t>(v); break;
+        case 10:
+            lf[idx & 15] = v;
+            lf_written |= 1u << (idx & 15);
+            if ((idx & 15) == 15) lf_stale = false;
+            break;
+        case 11:
+            lf_sb[idx & 127] = v;
+            lf_sb_written[(idx >> 6) & 1] |= 1ull << (idx & 63);
+            break;
         default: fprintf(stderr, "npu_emu: table %d\n", sel); abort();
         }
     }
@@ -419,6 +434,32 @@ namespace
             if (thr[cand] <= sum) lo = cand;
         }
         return lo - 128;
+    }
+    int64_t lf_c(int lo_entry) { return sext(lf[lo_entry + 1], 16) * (1LL << 32) + lf[lo_entry]; }
+    // unit M, register set k (0: MUL(mean, gain), 1: MUL(x, gain))
+    int8_t m_mul(int k, int8_t a, int8_t b)
+    {
+        const int32_t p = (a + sext(lf[8 + k], 10)) * (b + sext(lf[8 + k] >> 16, 10));
+        uint64_t c = static_cast<uint64_t>(lf_c(2 + 2 * k)) & 0xFFFFFFFFFFFFull;
+        if (p < 0) c = (c & ~(0xFFFFull << 24)) | (static_cast<uint64_t>(lf[6 + k] & 0xFFFF) << 24);
+        const int64_t cs = static_cast<int64_t>(c << 16) >> 16;
+        const int64_t sum = static_cast<int64_t>(p) * (lf[k] & 0xFFFFFF) + cs;
+        const int64_t u = sum >> (27 + ((lf[10] >> (4 * k)) & 15));
+        return static_cast<int8_t>(std::min<int64_t>(127, std::max<int64_t>(-128, u)));
+    }
+    // one Q lane: the squared difference of x against the scaled mean
+    int8_t q_square(int8_t x, int8_t mean)
+    {
+        const int i = static_cast<uint8_t>(mean) ^ 0x80;
+        const int32_t sb = sext(lf_sb[i >> 1] >> (16 * (i & 1)), 16);
+        const int64_t d = (x + sext(lf[14], 10)) * 64 - sb;
+        if (d * d >= (1LL << 30)) { fprintf(stderr, "npu_emu: Q lane d^2 = %lld overflows\n", static_cast<long long>(d * d)); abort(); }
+        const int64_t c = lf_c(12);
+        if (c < 0) { fprintf(stderr, "npu_emu: Q lane C is negative\n"); abort(); }
+        const int64_t p1 = ((d * d) & 0x1FFFF) * (lf[11] & 0xFFFFFF) + c;
+        const int64_t p2 = ((d * d) >> 17) * (lf[11] & 0xFFFFFF) + (p1 >> 17);
+        const uint32_t u = static_cast<uint32_t>((p2 >> 23) & 0xFFFF) >> ((lf[14] >> 16) & 7);
+        return static_cast<int8_t>(static_cast<int>(std::min(u, 255u)) - 128);
     }
     inline int8_t byte_of(const uint32_t* w, int i) { return static_cast<int8_t>(w[i >> 2] >> (8 * (i & 3))); }
 
@@ -466,6 +507,15 @@ namespace
             err_flags |= (job == 1 || job == 3) ? 4 : 1;
             return;
         }
+        const bool fast = (job == 1 || job == 3) && (lf[15] & 1);
+        const bool sq_half = fast && words >= 2 && !(words & 1);
+        if (fast && (lf_stale || (lf_written & 0xFFFF) != 0xFFFF || lf_sb_written[0] != ~0ull ||
+                     lf_sb_written[1] != ~0ull))
+        {
+            fprintf(stderr, "npu_emu: fast LayerNorm with constants missing or older than the EW slots\n");
+            abort();
+        }
+        if (fast) ++g_ops[5];
         for (int r = 0; r < rows; ++r)
         {
             const uint32_t n_in = job == 2 ? words : 4 * words;
@@ -497,7 +547,9 @@ namespace
                 for (int i = 0; i < n; ++i) sum += x[i];
                 const int8_t mean = static_cast<int8_t>(search(mean_thr, sum));
                 int32_t sq = 0;
-                for (int i = 0; i < n; ++i) sq += ew(0, x[i], mean);
+                const int n_ew = sq_half ? n / 2 : n;
+                for (int i = 0; i < n_ew; ++i) sq += ew(0, x[i], mean);
+                for (int i = n_ew; i < n; ++i) sq += q_square(x[i], mean);
                 const int var = search(var_thr, sq);
                 const int32_t iv = inv_lut[var + 128];
                 {
@@ -515,12 +567,12 @@ namespace
                 for (int i = 0; i < n; ++i)
                 {
                     const int8_t g = ew(1, inv, byte_of(gamma_w, i));
-                    const int8_t mm = ew(2, mean, g);
+                    const int8_t mm = fast ? m_mul(0, mean, g) : ew(2, mean, g);
                     const int8_t off = ew(3, byte_of(beta_w, i), mm);
-                    const int8_t mx = ew(4, x[i], g);
+                    const int8_t mx = fast ? m_mul(1, x[i], g) : ew(4, x[i], g);
                     out[i] = ew(5, mx, off);
                 }
-                g_npu_cycles += 7 * words;
+                g_npu_cycles += fast ? 3 * words + (sq_half ? words / 2 : words) : 7 * words;
             }
             else
             {
@@ -600,6 +652,7 @@ extern "C" void npu_emu_report(void)
     fprintf(stderr, "npu_emu: row jobs ew=%lld ln=%lld smx=%lld, est. NPU busy %llu cycles\n",
             static_cast<long long>(g_ops[0]), static_cast<long long>(g_ops[1]),
             static_cast<long long>(g_ops[2]), static_cast<unsigned long long>(g_npu_cycles));
+    fprintf(stderr, "npu_emu: fast LayerNorm jobs %lld\n", static_cast<long long>(g_ops[5]));
 }
 extern "C" uint64_t npu_emu_cycles(void) { return g_npu_cycles; }
 
@@ -634,7 +687,10 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
         if (b & 0x80000000u)
             table((b >> 16) & 15, b & 1023, a);
         else
+        {
             slots[(b >> 4) & 7].f[b & 15] = static_cast<int32_t>(a);
+            if (((b >> 4) & 7) < 6) lf_stale = true;
+        }
         return 0;
     case 7:
         if (funct7 & 8)

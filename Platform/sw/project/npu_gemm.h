@@ -197,11 +197,19 @@ void npu_x_forget();
 // valid), all indexed by int8 value + 128; 3 softmax column class (0..3);
 // 4 gamma words; 5 beta words; 6 softmax pre-table (class * 256 + score + 128);
 // 7 softmax exp0; 8 softmax accum (both indexed by max - value).
+// 10 and 11 select and feed the fast LayerNorm path: 10 holds the 24-bit
+// constants of the two MULs (run in front of the elementwise unit) and of the
+// second squared-difference unit, entry 15 turns the path on for the following
+// LN and ADD+LN jobs; 11 holds the scaled mean of that unit, two int16 per
+// entry (mean + 128 = 2i, 2i + 1). Constants as in npu_mq (npu_ew.v); software
+// must prove them against the TFLite arithmetic, and write entry 15 = 0 for a
+// LayerNorm it cannot.
 enum NpuRowTable : uint32_t
 {
     kRowMeanThr = 0, kRowVarThr = 1, kRowInv = 2, kRowClass = 3, kRowGamma = 4, kRowBeta = 5,
     kRowPre = 6, kRowExp0 = 7, kRowAccum = 8,
     kRowAOffset = 9,   // byte offsets of gathered A rows (a_stride kRowGather)
+    kRowLnFast = 10, kRowLnSb = 11,
 };
 inline void npu_row_table(NpuRowTable table, int index, uint32_t value)
 {

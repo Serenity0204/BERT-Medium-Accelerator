@@ -206,6 +206,14 @@ namespace
         return Clamp(static_cast<int32_t>(TfLiteRound(avg * scale + bias)) + out.zero_point);
     }
 
+    // Constants of the row unit's fast LayerNorm path (npu_mq, tables 10 and 11).
+    struct LnFast
+    {
+        bool on;            // every constant is proven equal to the TFLite arithmetic
+        uint32_t reg[15];   // table 10, entries 0..14
+        uint32_t sb[128];   // table 11
+    };
+
     struct LayerNormData
     {
         ArithmeticParams square, epsilon, gamma, mul_x, mul_mean, subtract, add;
@@ -224,6 +232,7 @@ namespace
         uint16_t* inv_lut;
         bool use_row;
         int8_t epsilon_value;   // epsilon the inverse table was built for
+        LnFast fast;
     };
 
     // Elementwise-unit slots used by LayerNorm.
@@ -375,8 +384,204 @@ namespace
         }
     }
 
+    // The fast path replaces TFLite's two roundings by floor((z * m + C) / 2^s)
+    // with a 24-bit m. TFLite's function and the hardware's are both monotonic
+    // in z (the product for a MUL, |d| for the square), so they are equal on
+    // [lo, hi] when, for each output v, the hardware reaches v exactly where the
+    // reference first does. That bounds C; an empty interval means no proof.
+
+    // first[v - v_min] = smallest z in [lo, hi] with f(z) >= v, else hi + 1.
+    template <typename F>
+    void FirstReaching(F f, int32_t lo, int32_t hi, int v_min, int v_max, int32_t* first)
+    {
+        for (int v = v_min; v <= v_max; ++v)
+        {
+            int32_t a = lo, b = hi + 1;
+            while (a < b)
+            {
+                const int32_t mid = a + (b - a) / 2;
+                if (f(mid) >= v)
+                    b = mid;
+                else
+                    a = mid + 1;
+            }
+            first[v - v_min] = a;
+        }
+    }
+
+    // Narrows [*cl, *ch] to the C with floor((g(z) + C) / 2^s) == f(z) on [lo, hi]
+    // (g: the hardware's scaled operand, non-decreasing).
+    template <typename G>
+    bool BoundC(G g, int32_t lo, int32_t hi, int v_min, int v_max, const int32_t* first, int s,
+                int64_t* cl, int64_t* ch)
+    {
+        for (int v = v_min; v <= v_max; ++v)
+        {
+            const int32_t z = first[v - v_min];
+            const int64_t at = static_cast<int64_t>(v) * (int64_t{1} << s);
+            if (z <= hi) *cl = std::max(*cl, at - g(z));
+            if (z > lo) *ch = std::min(*ch, at - g(z - 1) - 1);
+        }
+        return *cl <= *ch;
+    }
+
+    constexpr int kMTries[] = {0, 1, -1, 2, -2, 3, -3};
+
+    // Unit M for one MUL slot: m, C (negative products use C - 2^24) and s - 27.
+    bool SolveMul(const EwParams& e, int32_t* first, uint32_t* m_out, int64_t* c_out, int* sel, int64_t* slack)
+    {
+        const int ro = -e.out_shift;
+        if (e.mode != EwMode::Mul || ro < 3 || ro > 18 || e.out_multiplier < (1 << 30) || e.act_min != -128 ||
+            e.act_max != 127 || e.a_offset < -127 || e.a_offset > 128 || e.b_offset < -127 || e.b_offset > 128)
+            return false;
+        const int32_t ends[4] = {(-128 + e.a_offset) * (-128 + e.b_offset), (-128 + e.a_offset) * (127 + e.b_offset),
+                                 (127 + e.a_offset) * (-128 + e.b_offset), (127 + e.a_offset) * (127 + e.b_offset)};
+        const int32_t lo = *std::min_element(ends, ends + 4), hi = *std::max_element(ends, ends + 4);
+        auto f = [&](int32_t p) {
+            return static_cast<int>(Clamp(MultiplyByQuantizedMultiplier(p, e.out_multiplier, e.out_shift) + e.out_offset));
+        };
+        FirstReaching(f, lo, hi, -127, 127, first);
+        const int s = ro + 24;
+        constexpr int64_t kHalf = int64_t{1} << 24;   // added for a product >= 0
+        constexpr int64_t kNone = int64_t{1} << 62;
+        for (int step : kMTries)
+        {
+            const int64_t m = ((static_cast<int64_t>(e.out_multiplier) + 64) >> 7) + step;
+            if (m >= (1 << 24)) continue;
+            auto g = [&](int32_t p) { return p * m + (p >= 0 ? kHalf : 0); };
+            int64_t cl = -kNone, ch = kNone;
+            if (!BoundC(g, lo, hi, -127, 127, first, s, &cl, &ch)) continue;
+            const int64_t neg = cl == -kNone ? ch : ch == kNone ? cl : cl + (ch - cl) / 2;
+            const int64_t pos = neg + kHalf;
+            // the two differ in bits [39:24] only
+            if ((neg >> 40) != (pos >> 40) || neg < -(int64_t{1} << 46) || pos > (int64_t{1} << 46)) continue;
+            *m_out = static_cast<uint32_t>(m);
+            *c_out = pos;
+            *sel = s - 27;
+            *slack = ch - cl;
+            return true;
+        }
+        return false;
+    }
+
+    // The Q lanes for the squared-difference slot (sb[mean + 128] filled here).
+    bool SolveSquare(const EwParams& e, int32_t* first, LnFast& fast, int64_t* slack)
+    {
+        const int ro = -e.out_shift;
+        if (e.mode != EwMode::SquaredDiff || e.left_shift != 7 || e.a_multiplier != (1 << 30) || e.a_shift != 0 ||
+            e.out_offset != -128 || e.act_min != -128 || e.act_max != 127 || ro < 16 || ro > 23 ||
+            e.out_multiplier < (1 << 30) || e.a_offset < -127 || e.a_offset > 128 || e.b_offset < -127 ||
+            e.b_offset > 128 || e.b_shift > 0)
+            return false;
+        int32_t sb_min = INT32_MAX, sb_max = INT32_MIN;
+        for (int i = 0; i < 256; ++i)
+        {
+            const int32_t sb = MultiplyByQuantizedMultiplier((i - 128 + e.b_offset) * 128, e.b_multiplier, e.b_shift);
+            if (sb < -16320 || sb > 16320) return false;   // |d| < 2^15
+            sb_min = std::min(sb_min, sb);
+            sb_max = std::max(sb_max, sb);
+            const uint32_t half = static_cast<uint32_t>(sb) & 0xFFFF;
+            if (i & 1)
+                fast.sb[i >> 1] |= half << 16;
+            else
+                fast.sb[i >> 1] = half;
+        }
+        const int32_t dmax = std::max((127 + e.a_offset) * 64 - sb_min, sb_max - (-128 + e.a_offset) * 64);
+        auto f = [&](int32_t d) {
+            return static_cast<int>(std::min<int32_t>(
+                255, MultiplyByQuantizedMultiplier(d * d, e.out_multiplier, e.out_shift)));
+        };
+        FirstReaching(f, 0, dmax, 1, 255, first);
+        const int s = ro + 24;
+        for (int step : kMTries)
+        {
+            const int64_t m = ((static_cast<int64_t>(e.out_multiplier) + 64) >> 7) + step;
+            if (m >= (1 << 24)) continue;
+            auto g = [&](int32_t d) { return static_cast<int64_t>(d) * d * m; };
+            int64_t cl = 0, ch = (int64_t{1} << 47) - 1;
+            if (!BoundC(g, 0, dmax, 1, 255, first, s, &cl, &ch)) continue;
+            const int64_t c = cl + (ch - cl) / 2;
+            fast.reg[11] = static_cast<uint32_t>(m);
+            fast.reg[12] = static_cast<uint32_t>(c);
+            fast.reg[13] = static_cast<uint32_t>(c >> 32);
+            fast.reg[14] = (static_cast<uint32_t>(s - 40) << 16) | (static_cast<uint32_t>(e.a_offset) & 0x3FF);
+            *slack = ch - cl;
+            return true;
+        }
+        return false;
+    }
+
+    // Table 10 and 11 contents of one LayerNorm; on = false leaves it on the
+    // plain pass sequence.
+    void BuildLnFast(LayerNormData& d)
+    {
+        static int32_t first[256];
+        LnFast& fast = d.fast;
+        fast.on = false;
+#ifdef NPU_HOST_EMU
+        if (getenv("NPU_LN_NO_FAST")) return;
+#endif
+        uint32_t m[2];
+        int64_t c[2], slack[3];
+        int sel[2];
+        const EwParams* mul[2] = {&d.ew[kLnMulMean], &d.ew[kLnMulX]};
+        bool ok = SolveSquare(d.ew[kLnSquare], first, fast, &slack[2]);
+        for (int k = 0; k < 2 && ok; ++k) ok = SolveMul(*mul[k], first, &m[k], &c[k], &sel[k], &slack[k]);
+        if (ok)
+        {
+            for (int k = 0; k < 2; ++k)
+            {
+                fast.reg[k] = m[k];
+                fast.reg[2 + 2 * k] = static_cast<uint32_t>(c[k]);
+                fast.reg[3 + 2 * k] = static_cast<uint32_t>(c[k] >> 32);
+                fast.reg[6 + k] = static_cast<uint32_t>((c[k] - (int64_t{1} << 24)) >> 24) & 0xFFFF;
+                fast.reg[8 + k] = ((static_cast<uint32_t>(mul[k]->b_offset) & 0x3FF) << 16) |
+                                  (static_cast<uint32_t>(mul[k]->a_offset) & 0x3FF);
+            }
+            fast.reg[10] = static_cast<uint32_t>(sel[0] | (sel[1] << 4));
+        }
+        fast.on = ok;
+#ifdef NPU_HOST_EMU
+        if (getenv("NPU_EMU_VERBOSE"))
+        {
+            if (ok)
+                fprintf(stderr, "ln fast: on, C interval widths %lld %lld %lld\n", static_cast<long long>(slack[0]),
+                        static_cast<long long>(slack[1]), static_cast<long long>(slack[2]));
+            else
+                fprintf(stderr, "ln fast: off\n");
+        }
+#endif
+    }
+
+    // Row-unit tables and EW slots 0..5 for one LayerNorm. The NPU must be idle
+    // (table writes are not queued).
+    void LoadLn(const LayerNormData& d)
+    {
+        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
+        for (int i = 0; i < 256; ++i)
+        {
+            npu_row_table(kRowMeanThr, i, static_cast<uint32_t>(d.mean_thr[i]) & 0x3FFFF);
+            npu_row_table(kRowVarThr, i, static_cast<uint32_t>(d.var_thr[i]) & 0x3FFFF);
+            npu_row_table(kRowInv, i, d.inv_lut[i]);
+        }
+        const auto* gamma = reinterpret_cast<const uint32_t*>(d.gamma_copy);
+        const auto* beta = reinterpret_cast<const uint32_t*>(d.beta_copy);
+        for (int i = 0; i < kWidth / 4; ++i)
+        {
+            npu_row_table(kRowGamma, i, gamma[i]);
+            npu_row_table(kRowBeta, i, beta[i]);
+        }
+        if (d.fast.on)
+        {
+            for (int i = 0; i < 128; ++i) npu_row_table(kRowLnSb, i, d.fast.sb[i]);
+            for (int i = 0; i < 15; ++i) npu_row_table(kRowLnFast, i, d.fast.reg[i]);
+        }
+        npu_row_table(kRowLnFast, 15, d.fast.on ? 1 : 0);
+    }
+
     void BuildRowTables(TfLiteContext* ctx, LayerNormData& d, int8_t epsilon)
     {
+        BuildLnFast(d);
         MeanThresholds(d.x, d.mean, d.mean_thr);
         MeanThresholds(d.squared, d.variance, d.var_thr);
         for (int v = -128; v < 128; ++v)
@@ -393,20 +598,7 @@ namespace
     bool LayerNormEvalRow(const LayerNormData& d, const int8_t* input, int8_t* output)
     {
         if (((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 3) != 0) return false;
-        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
-        for (int i = 0; i < 256; ++i)
-        {
-            npu_row_table(kRowMeanThr, i, static_cast<uint32_t>(d.mean_thr[i]) & 0x3FFFF);
-            npu_row_table(kRowVarThr, i, static_cast<uint32_t>(d.var_thr[i]) & 0x3FFFF);
-            npu_row_table(kRowInv, i, d.inv_lut[i]);
-        }
-        const auto* gamma = reinterpret_cast<const uint32_t*>(d.gamma_copy);
-        const auto* beta = reinterpret_cast<const uint32_t*>(d.beta_copy);
-        for (int i = 0; i < kWidth / 4; ++i)
-        {
-            npu_row_table(kRowGamma, i, gamma[i]);
-            npu_row_table(kRowBeta, i, beta[i]);
-        }
+        LoadLn(d);
         npu_cache_clean();
         if (!npu_row_ln_issue(input, kWidth, output, kWidth, kTokens, kWidth / 4)) return false;
         const uint32_t flags = npu_wait_flags();
@@ -1112,26 +1304,6 @@ namespace
         d.use_row = true;
         BuildRowTables(ctx, d, d.epsilon_value);
         return kTfLiteOk;
-    }
-
-    // Row-unit tables and EW slots 0..5 for one LayerNorm. The NPU must be idle
-    // (table writes are not queued).
-    void LoadLn(const LayerNormData& d)
-    {
-        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
-        for (int i = 0; i < 256; ++i)
-        {
-            npu_row_table(kRowMeanThr, i, static_cast<uint32_t>(d.mean_thr[i]) & 0x3FFFF);
-            npu_row_table(kRowVarThr, i, static_cast<uint32_t>(d.var_thr[i]) & 0x3FFFF);
-            npu_row_table(kRowInv, i, d.inv_lut[i]);
-        }
-        const auto* gamma = reinterpret_cast<const uint32_t*>(d.gamma_copy);
-        const auto* beta = reinterpret_cast<const uint32_t*>(d.beta_copy);
-        for (int i = 0; i < kWidth / 4; ++i)
-        {
-            npu_row_table(kRowGamma, i, gamma[i]);
-            npu_row_table(kRowBeta, i, beta[i]);
-        }
     }
 
     // LayerNorm of `rows` rows on the CPU, step for step as the reference kernel.

@@ -37,6 +37,7 @@ wire        ibuf_flush;
 wire        fetch_valid;
 wire        ibus_ready;
 wire        ibus_hit;
+wire        adv_rom, adv_gate, adv_match;
 wire        inst_valid;
 wire [31:0] fetch_addr;
 wire [31:0] inst_data;
@@ -114,7 +115,9 @@ end
         .ibuf_almost_full_i (ibuf_almost_full), 
         .ibuf_push_o        (ibuf_push),
         .ibuf_flush_o       (ibuf_flush),
-        .ibus_hit_i         (ibus_hit),
+        .adv_rom_i          (adv_rom),
+        .adv_gate_i         (adv_gate),
+        .adv_match_i        (adv_match),
         .ibus_ready_i       (ibus_ready),
         .inst_valid_i       (inst_valid),
         .ibus_fetch_vld_o   (fetch_valid),
@@ -132,6 +135,9 @@ end
         .ibus_ready     (ibus_ready),
         .inst_valid     (inst_valid),
         .ibus_hit       (ibus_hit),
+        .adv_rom_o      (adv_rom),
+        .adv_gate_o     (adv_gate),
+        .adv_match_o    (adv_match),
         .inst_o         (inst_data),
         .pc_o           (inst_pc),
         .invalidate_i   (ibus_invld),

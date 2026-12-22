@@ -11,6 +11,9 @@ module icache_plus(
 	output reg [31:0] cpu_inst_o,
     output reg i_exception, 
 	output hit_o, 
+	output rdy_always_o,   // icache_rdy_o and hit_o in parts: see the assigns
+	output rdy_if_hit_o,
+	output match_o,
 	output reg icache_vld_o,
     input rm_rdy, 
 	output reg [31:0] mem_addr, 
@@ -44,7 +47,22 @@ module icache_plus(
     parameter IDLE = 0, RM = 1, UPDATE = 2, RECOMP = 3;
     reg [1:0] cs;
     
-    assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i);
+    // 95 MHz: the tag compare (through the tag RAM) is the late input of the
+    // PC and fetch enables. The other terms are kept as signals of their own,
+    // so each enable is one gate after the compare:
+    // icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i).
+    (* keep = "true" *) wire rdy_always = (cs == IDLE) && (!fetch_vld || invalidate_i || flush_i);
+    (* keep = "true" *) wire rdy_if_hit = (cs == IDLE) && sram_ready;
+    (* keep = "true" *) wire take_ok = (cs == IDLE) && !invalidate_i && !flush_i && fetch_vld && sram_ready;
+    assign match_o      = match1 | match0;
+    assign rdy_always_o = rdy_always;
+    assign rdy_if_hit_o = rdy_if_hit;
+    assign icache_rdy_o = rdy_always || (rdy_if_hit && match_o);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)                  cpu_inst_o <= 32'h00000013; // NOP
+        else if (take_ok && match_o) cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
+    end
     
     assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
     assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[12:5];
@@ -57,7 +75,6 @@ module icache_plus(
             cs <= IDLE; vld_out_inst <= 0; req_rm <= 0; fifo_en <= 0;
             {wr_vld1, wr_vld0} <= 2'b00; vld_i <= 0; i_exception <= 0;
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
-            cpu_inst_o <= 32'h00000013; // NOP
         end else begin
             case(cs)
                 IDLE : begin
@@ -69,7 +86,6 @@ module icache_plus(
                         {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
                     end else if(hit && fetch_vld) begin
                         cs <= IDLE; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= {match1, match0}; icache_vld_o <= 1;
-                        cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     end else if(fetch_vld) begin
                         cs <= RM; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= 0; req_rm <= 1; icache_vld_o <= 0;
                     end else begin
@@ -107,6 +123,8 @@ module icache_plus(
     end
     
     fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    // The valid bits are a 256:1 mux of flip-flops. A hit counts only in
+    // IDLE, where the set is idx_i, so their read leaves out the state mux.
+    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .vld_index(idx_i), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .vld_index(idx_i), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

@@ -12,7 +12,7 @@ module npu_clk2x (
 `ifdef SYNTHESIS
     wire fb, fb_buf, clk2x_mmcm;
     MMCME2_BASE #(
-        .CLKIN1_PERIOD(11.111),
+        .CLKIN1_PERIOD(10.526),
         .DIVCLK_DIVIDE(1),
         .CLKFBOUT_MULT_F(12.0),
         .CLKOUT0_DIVIDE_F(6.0)

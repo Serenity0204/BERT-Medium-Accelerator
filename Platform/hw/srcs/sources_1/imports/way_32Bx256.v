@@ -28,6 +28,7 @@ module way_32Bx256(
     input wr_vld,
     input [18:0]tag_i,
     input [7:0]index,
+    input [7:0]vld_index, // set whose valid bit is read (see icache_plus.v)
     input [2:0]word_offset, // equal to the first three of 5 bits offset.
     input [255:0]mem_data,
     input vld_i,
@@ -38,7 +39,7 @@ module way_32Bx256(
     // parameter definition //
     
     // instance struction //
-    vld_block1bx256 v_arr(.clk(clk), .rst_n(rst_n), .invalidate(invalidate), .write(wr_vld), .vld_i(vld_i), .index(index), .vld_o(vld_o));
+    vld_block1bx256 v_arr(.clk(clk), .rst_n(rst_n), .invalidate(invalidate), .write(wr_vld), .vld_i(vld_i), .index(index), .rindex(vld_index), .vld_o(vld_o));
     tag_block19bx256 t_arr (.clk(clk), .write(write), .index(index), .tag_i(tag_i), .tag_o(tag_o));
     data_block32Bx256 d_arr (.clk(clk), .mem_wr(write), .index(index), .word_ofs(word_offset), .mem_data(mem_data), .cpu_inst_o(cpu_inst_o));
     

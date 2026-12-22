@@ -17,6 +17,15 @@
 // the inverse root for each variance (bit 8 = entry valid). All three tables
 // are indexed by the int8 value + 128.
 //
+//            With the fast flag (table 10), software having checked the
+//            constants of this LayerNorm, the same results take fewer passes
+//            (npu_mq): the MULs of slots 2 and 4 run in a unit M in front of the
+//            EW unit, so offset = SUB(beta, M(mean, gain)) and
+//            out = ADD(M(x, gain), off) are one pass each; and sum2 is one pass
+//            of half the row (even words), words 0 .. words/2 - 1 through the
+//            EW unit and the other half through squaring lanes Q, which read the
+//            A buffer's second port.
+//
 //   ADD+LN job: LN job on rows slot(A[r], B[r]) (EW slot = slot_cfg), the sum
 //            computed into the A buffer by a first pass and never written out
 //   A rows of EW, LN and ADD+LN jobs come from a_base + a_stride * r, or with
@@ -58,7 +67,7 @@ module npu_row (
 
     // tables: 0 mean_thr, 1 var_thr, 2 inv_lut, 3 column class, 4 gamma words,
     // 5 beta words, 6 pre (class * 256 + score + 128), 7 exp0, 8 accum,
-    // 9 gathered A row offsets
+    // 9 gathered A row offsets, 10 fast-path constants, 11 its sb table (npu_mq)
     input tab_we,
     input [3:0] tab_sel,
     input [9:0] tab_idx,
@@ -79,6 +88,7 @@ module npu_row (
     output [31:0] ew_a,
     output [31:0] ew_b,
     input ew_can_push,
+    input ew_can_far,         // ew_can_push for a pass through unit M
     output ew_pop,
     input [31:0] ew_result,
     input [11:0] ew_sum,      // signed byte sum of ew_result
@@ -176,6 +186,12 @@ module npu_row (
     reg [3:0] pn_sink;
     reg p_fill, pn_fill;   // the pass's results also go to offset cache entry oc_fe
     reg signed [17:0] sum2;
+    // fast path (npu_mq): the job runs it, and per pass: words to push and pop,
+    // operands through M (register set p_mset), second half of the row in Q
+    reg m_fast;
+    reg [7:0] p_len;
+    reg p_mpass, p_mset, p_q;
+    wire sq_half = m_fast && !m_words[0] && m_words[7:1] != 0;
 
     // writer packing
     reg [127:0] pack;
@@ -222,7 +238,12 @@ module npu_row (
     wire [31:0] rd [0:7];
     wire [31:0] rd1 [0:1];  // A buffers, second port: the softmax reads two bytes per cycle
     wire [6:0] smx_raddr;   // softmax pass 1 reads bytes through this word address
-    wire [6:0] smx_raddr1;
+    // second port of the A buffers: softmax lane 1 (word of its byte x_i + mis + 1),
+    // or the second half of a row for Q (word p_push + words / 2). One adder
+    // with the choice in its operands, so no mux follows it.
+    wire [8:0] r1_a, r1_b;
+    wire [8:0] r1 = r1_a + r1_b + {8'd0, m_smx};
+    wire [6:0] raddr1 = r1[8:2];
     wire [6:0] buf_raddr = m_smx ? smx_raddr : p_push[6:0];
     genvar gk;
     generate
@@ -240,7 +261,7 @@ module npu_row (
             end
             assign rd[gk] = mem[buf_raddr];
             if (gk < 2) begin : second
-                assign rd1[gk] = mem[smx_raddr1];
+                assign rd1[gk] = mem[raddr1];
             end
         end
     endgenerate
@@ -248,16 +269,48 @@ module npu_row (
     // ---------------- pass engine ----------------
     // the writer takes a full pack in the cycle a pop refills it
     wire sink_ok = p_sink != SINK_WR || !pack_valid || row_ready;
-    assign ew_push = p_run && p_push != m_words && ew_can_push && (!pn_valid || p_push < p_pop);
-    assign ew_slot = p_slot;
-    assign ew_a = p_src_a == SRC_SCALAR ? p_sc_a : rd[p_src_a[2:0]];
-    assign ew_b = p_src_b == SRC_SCALAR ? p_sc_b : rd[p_src_b[2:0]];
-    assign ew_pop = p_run && ew_has && p_pop != m_words && sink_ok;
+    // A push of the row unit (issue) goes to the EW unit, or through M, which
+    // pushes into the EW unit 10 cycles later. A direct pass never follows an M
+    // pass before that has been popped (pass_done), so the order holds.
+    // The fast output pass may run behind a cache copy into tmp1: word j only
+    // once the copy has written it.
+    wire cp_wait = p_mpass && p_mset && cp_active && !(cp_v && p_push[6:0] < cp_wa);
+    wire issue = p_run && p_push != p_len && (p_mpass ? ew_can_far : ew_can_push) &&
+                 (!pn_valid || p_push < p_pop) && !cp_wait;
+    wire [31:0] src_a = p_src_a == SRC_SCALAR ? p_sc_a : rd[p_src_a[2:0]];
+    wire [31:0] src_b = p_src_b == SRC_SCALAR ? p_sc_b : rd[p_src_b[2:0]];
+    wire m_busy, mo_valid, mo_set, q_busy, fast_cfg;
+    wire [31:0] mo_a, mo_b;
+    wire signed [17:0] q_acc;
+    reg q_clear;
+    assign ew_push = (issue && !p_mpass) || mo_valid;
+    assign ew_slot = mo_valid ? (mo_set ? 3'd5 : 3'd3) : p_slot;
+    assign ew_a = mo_valid ? mo_a : src_a;
+    assign ew_b = mo_valid ? mo_b : src_b;
+    npu_mq mq (
+        .clk(clk), .rst_n(rst_n), .tab_we(tab_we), .tab_sel(tab_sel), .tab_idx(tab_idx), .tab_val(tab_val),
+        .fast(fast_cfg),
+        // c: the offset (tmp1) for the output pass, beta for the offset pass
+        .m_issue(issue && p_mpass), .m_set(p_mset), .m_a(src_a), .m_b(src_b),
+        .m_c(p_mset ? (m_fuse ? rd[7] : rd[2]) : rd[5]),
+        .m_busy(m_busy), .mo_valid(mo_valid), .mo_set(mo_set), .mo_a(mo_a), .mo_b(mo_b),
+        .mean(mean), .q_clear(q_clear), .q_issue(issue && p_q), .q_x(rd1[s]),
+        .q_busy(q_busy), .q_acc(q_acc)
+    );
+`ifndef SYNTHESIS
+    always @(posedge clk)
+        if (issue && !p_mpass && m_busy) $display("ERROR: row unit: direct push while M is busy");
+`endif
+    assign ew_pop = p_run && ew_has && p_pop != p_len && sink_ok;
     assign sink_we = ew_pop && p_sink < 4'd8;
-    wire pass_done = p_run && p_pop == m_words && p_push == m_words && !pn_valid &&
+    wire pass_done = p_run && p_pop == p_len && p_push == p_len && !pn_valid && !q_busy &&
                      !(p_sink == SINK_WR && pack_valid);
     // all words pushed: the next pass of the row may start (its reads wait as above)
-    wire pass_go = p_run && p_push == m_words && !pn_valid;
+    wire pass_go = p_run && p_push == p_len && !pn_valid;
+    // the fast path's passes may also find no pass running
+    wire fast_go = !p_run || pass_go;
+    // the Q lanes' part of sum2, added as the SQD pass ends
+    wire q_add = st == S_P1 && pass_done && p_q;
 
     assign row_valid = pack_valid;
     assign row_addr = pack_addr;
@@ -331,8 +384,9 @@ module npu_row (
     // x_i (even there), lane 1 column x_i + 1. The max pass takes one.
     wire [8:0] x_byte = {1'b0, x_i} + {7'd0, mis[s]};
     wire [8:0] x_byte1 = x_byte + 9'd1;
+    assign r1_a = m_smx ? {1'b0, x_i} : {p_push[6:0], 2'b00};
+    assign r1_b = m_smx ? {7'd0, mis[s]} : {m_words[7:1], 2'b00};
     assign smx_raddr = x_byte[8:2];
-    assign smx_raddr1 = x_byte1[8:2];
     wire [31:0] x_word = rd[{2'b00, s}];
     wire [31:0] x_word1 = rd1[s];
     wire [7:0] x_b = x_word[8 * x_byte[1:0] +: 8];
@@ -538,7 +592,10 @@ module npu_row (
             p_sc_b <= cb;
             p_slot <= sl;
             p_push <= 0;
-            if (p_run && p_pop != m_words) begin
+            p_len <= m_words;
+            p_mpass <= 0;
+            p_q <= 0;
+            if (p_run && p_pop != p_len) begin
                 pn_valid <= 1;
                 pn_sink <= sk;
                 pn_fill <= fl;
@@ -586,6 +643,7 @@ module npu_row (
         end else begin
             ld_start <= 0;
             err_pulse <= 0;
+            q_clear <= 0;
             fx_we <= ew_pop && p_sink == SINK_WR && m_fwd;
             ld_prev <= ld_busy;
             lq_we <= lt_we;
@@ -600,6 +658,9 @@ module npu_row (
                 m_bs <= b_stride;
                 m_os <= o_stride;
                 m_slot <= slot_cfg;
+                m_fast <= fast_cfg && (job == 2'd1 || job == 2'd3);
+                p_q <= 0;
+                p_mpass <= 0;
                 m_fwd <= fwd;
                 fx_grp <= 0;
                 a_row <= a_base;
@@ -670,12 +731,11 @@ module npu_row (
             end
 
             // ---- pass engine ----
-            if (ew_push) p_push <= p_push + 8'd1;
+            if (issue) p_push <= p_push + 8'd1;
             if (ew_pop) begin
                 p_pop <= p_pop + 8'd1;
                 // ADD+LN: the row sum for the mean is taken from the ADD pass
                 if (m_fuse && p_sink[3:1] == 3'd0) xsum[p_sink[0]] <= xsum[p_sink[0]] + $signed(ew_sum);
-                if (p_sink == SINK_SUM) sum2 <= sum2 + $signed(ew_sum);
                 if (p_sink == SINK_WR && m_fwd) begin
                     fx_lane <= pr_row[3:0];
                     fx_addr <= fx_grp + {5'd0, p_pop[6:0]};
@@ -693,8 +753,9 @@ module npu_row (
                     end
                 end
             end
+            if (q_add || (ew_pop && p_sink == SINK_SUM)) sum2 <= sum2 + (q_add ? q_acc : $signed(ew_sum));
             // a queued pass takes over the pop side once the previous one is popped
-            if (pn_valid && p_pop == m_words) begin
+            if (pn_valid && p_pop == p_len) begin
                 p_sink <= pn_sink;
                 p_fill <= pn_fill;
                 p_pop <= 0;
@@ -760,6 +821,11 @@ module npu_row (
                         sum2 <= 0;
                         start_pass({3'd0, s}, 0, SRC_SCALAR,
                                    {4{(key >= thr ? cand : lo) ^ 8'h80}}, 3'd0, SINK_SUM, 1'b0);
+                        q_clear <= 1;
+                        if (sq_half) begin
+                            p_len <= {1'b0, m_words[7:1]};
+                            p_q <= 1;
+                        end
                     end else bitn <= bitn - 3'd1;
                 end
                 S_P1: if (pass_done) begin
@@ -815,14 +881,21 @@ module npu_row (
                             st <= r_hit ? S_P4 : S_P2;
                         end else begin
                             start_pass(SRC_SCALAR, {4{r_inv}}, 4'd4, 0, 3'd1, 4'd6, 1'b0);
-                            st <= S_P2;
+                            st <= m_fast && r_hit ? S_P4 : S_P2;
                         end
                     end
                 end
                 // P2..P6 each start once the previous pass has pushed all its words
-                S_P2: if (pass_go || skip) begin
+                // Fast path: S_P2 starts the offset pass, S_P4 the output pass
+                // (which reads tmp1: cp_wait), then S_P6.
+                S_P2: if (m_fast ? fast_go : pass_go || skip) begin
                     skip <= 0;
-                    if (oc_use) begin
+                    if (m_fast) begin
+                        start_pass(SRC_SCALAR, {4{mean}}, 4'd6, 0, 3'd3, tmp1, 1'b1);
+                        p_mpass <= 1;
+                        p_mset <= 0;
+                        st <= S_P4;
+                    end else if (oc_use) begin
                         start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2, 1'b0);
                         st <= S_P5;
                     end else begin
@@ -834,10 +907,17 @@ module npu_row (
                     start_pass(4'd5, 0, tmp1, 0, 3'd3, tmp1, 1'b1);
                     st <= S_P4;
                 end
-                S_P4: if (pass_go || skip) begin
+                S_P4: if (m_fast ? fast_go : pass_go || skip) begin
                     skip <= 0;
-                    start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2, 1'b0);
-                    st <= S_P5;
+                    if (m_fast) begin
+                        start_pass({3'd0, s}, 0, 4'd6, 0, 3'd5, SINK_WR, 1'b0);
+                        p_mpass <= 1;
+                        p_mset <= 1;
+                        st <= S_P6;
+                    end else begin
+                        start_pass({3'd0, s}, 0, 4'd6, 0, 3'd4, tmp2, 1'b0);
+                        st <= S_P5;
+                    end
                 end
                 S_P5: if (pass_go && !cp_active) begin
                     start_pass(tmp2, 0, tmp1, 0, 3'd5, SINK_WR, 1'b0);

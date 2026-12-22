@@ -5,6 +5,12 @@ module I_bus(
     output       ibus_ready,
     output       inst_valid,
     output       ibus_hit,
+    // Fetch_ctrl's PC advance in parts, the tag compare by itself:
+    // ibus_hit && ibus_ready == adv_rom || (adv_gate && match)
+    // (with the instruction buffer not almost full, i.e. fetch_vld high).
+    output       adv_rom_o,
+    output       adv_gate_o,
+    output       adv_match_o,
     
     input        fetch_vld,
     input [31:0] fetch_addr,
@@ -33,13 +39,22 @@ module I_bus(
     wire is_rom_addr   = (fetch_addr <= IROM_END);
     wire is_cache_addr = (fetch_addr <= ICache_END) && (fetch_addr >= ICache_BASE);
 
+    // fetch_vld && ibus_ready, with the tag compare as the last input
+    wire        ic_rdy_always, ic_rdy_if_hit, ic_match;
+    (* keep = "true" *) wire take_e = fetch_vld && (!is_cache_addr || ic_rdy_always);
+    (* keep = "true" *) wire take_h = fetch_vld && ic_rdy_if_hit;
     reg [31:0] inst_pc_reg;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) 
             inst_pc_reg <= 32'd0;
-        else if (fetch_vld && ibus_ready) 
+        else if (take_e || (take_h && ic_match)) 
             inst_pc_reg <= fetch_addr;
     end
+`ifdef FWD_CHECK
+    always @(posedge clk) if (rst_n && ((take_e || (take_h && ic_match)) != (fetch_vld && ibus_ready) ||
+            (fetch_vld && (ibus_hit && ibus_ready) != (adv_rom_o || (adv_gate_o && adv_match_o)))))
+        $display("IFETCH_MISMATCH t=%0t", $time);
+`endif
     assign pc_o = inst_pc_reg;
 
     // BootROM
@@ -82,6 +97,9 @@ module I_bus(
         .i_exception    (icache_excp),     
         .icache_vld_o   (icache_vld),     
         .hit_o          (cache_hit),
+        .rdy_always_o   (ic_rdy_always),
+        .rdy_if_hit_o   (ic_rdy_if_hit),
+        .match_o        (ic_match),
         
         .rm_rdy         (rm_rdy),    
         .mem_addr       (rm_addr),   
@@ -94,6 +112,9 @@ module I_bus(
     // output
     assign ibus_hit   = icache_hit | rom_hit;
     assign ibus_ready = is_cache_addr ? icache_rdy : 1'b1;
+    assign adv_rom_o   = rom_hit;
+    assign adv_gate_o  = is_cache_addr && ic_rdy_if_hit;
+    assign adv_match_o = ic_match;
     
     assign inst_valid = icache_vld | rom_vld; 
     assign inst_o     = icache_vld ? cache_inst : rom_inst;

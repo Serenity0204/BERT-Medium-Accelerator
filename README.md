@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 95 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 90 MHz (WNS +0.137 ns, WHS +0.014 ns).
+All 5 public cases pass. Timing is met at 95 MHz (WNS +0.126 ns, WHS +0.007 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 88 ms** (438 ms for all 5; 83 to 91 ms per sample, 7.9M cycles on average at 90 MHz) |
+| This design | **about 80 ms** (399 ms for all 5; 76 to 83 ms per sample, 7.6M cycles on average at 95 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -92,7 +92,8 @@ These tables are built once, in each operator's Prepare. None of them depends on
 
 - **LayerNorm:**
   - mean thresholds and variance thresholds (for each INT8 result, the smallest sum that produces it), plus a table of inverse square roots;
-  - 16-byte aligned copies of gamma and beta.
+  - 16-byte aligned copies of gamma and beta;
+  - shortened (24-bit) multiplier constants for the two-MUL-in-front path of the row unit (see "LayerNorm in fewer passes"). Prepare proves them: TFLite's rounding and the hardware's are both monotonic, so it finds, for every output value, the first operand that reaches it and checks that the hardware switches at the same operand. A LayerNorm whose constants cannot be proven uses the plain pass sequence. All 17 LayerNorms of this model are proven.
 - **Softmax:**
   - per mask value, a table that folds the score rescale and the mask ADD (`pre[class][score]`);
   - the `exp` and accumulation tables of `reference_ops::Softmax`;
@@ -115,7 +116,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | X, W buffers | `npu_ram.v` | Block RAM with byte write enables |
 | K-mask | `npu_kmask.v` | Records which FFN1 outputs are non-zero, for the FFN2 k-skip |
 | Writer | `npu_writer.v` | Writes INT8 output rows of any length and alignment back to DDR |
-| EW unit | `npu_ew.v` | 4-lane elementwise MUL / ADD / SUB / squared-difference with TFLM rounding |
+| EW unit | `npu_ew.v` | 4-lane elementwise MUL / ADD / SUB / squared-difference with TFLM rounding; next to it, a 4-lane multiplier in front of the EW input and 4 more squared-difference lanes, for LayerNorm (`npu_mq`) |
 | Row unit | `npu_row.v` | Whole-row jobs: ADD, LayerNorm, ADD+LayerNorm and softmax |
 
 ### Optimizations
@@ -141,8 +142,9 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | Writer queue | The writer takes the next row while it is still sending the current one (2-entry queue), so row-unit jobs do not stall on DDR writes. |
 | LayerNorm pass overlap | A LayerNorm pass whose result goes back into the row buffer starts while the previous pass is still draining the EW pipeline. |
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
+| LayerNorm in fewer passes | The MUL of offset = beta − mean × gain and of out = x × gain + offset runs in a multiplier in front of the EW unit, so each takes one pass instead of two. The squared-difference pass handles the two halves of a row at the same time. In simulation, a row takes about 550 cycles instead of 800. |
 
-### NPU pipeline changes for 70 to 90 MHz
+### NPU pipeline changes for 70 to 95 MHz
 
 Each change shortens a path that was too long. None changes a result.
 
@@ -168,6 +170,8 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_core.v`: the drain pipeline has 11 stages. The zero-point add and the clamp are separate stages, and the clamp's two compares run in parallel.
 - `npu_loader.v`, read requests: the gather walk decides from registers only. The k-mask bits from the current row on are held in a shift register with the next mask word read ahead, and a down counter gives the remaining rows.
 - `npu_core.v`: the group-skip scan reads two bitmap words (8 k) per cycle, so that it keeps ahead of an array that takes two k per cycle.
+- `npu_core.v`: every X and W buffer bank has its own copy of the read address register. One register driving block RAMs all over the chip was a critical path made of routing alone. The GEMM offsets are registered once more before their product.
+- `npu_row.v`: the softmax's second read port and the LayerNorm's second half-row share one address adder, with the choice in its operands.
 
 ## Software
 
@@ -183,7 +187,7 @@ The NPU has no hardware cache coherence.
 - After a job, it invalidates the output lines (`cbo.inval`).
 - Inside the fused encoder layers, the full write-back runs only before the first layer. Later layers read and write only NPU-written buffers, so they clean just the one CPU-written softmax row of a degenerate layer (`cbo.clean` per line). A `fence.i` costs about 3000 cycles and also empties the I-cache.
 
-### CPU changes for 65 to 90 MHz
+### CPU changes for 65 to 95 MHz
 
 The CPU's critical paths ran from the branch and D-cache decisions into the frontend's enables and into the D-cache RAMs. These changes in `Platform/hw/srcs/sources_1/imports/` fix this:
 
@@ -214,6 +218,11 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `Backend_top.v`: the "ID holds a memory operation" flag that admission checks is decoded before the ID register, not after it. A simulation-only check compares it with the old decode every cycle.
 - `Register.v`: the register file has its own two-stage copy of the reset. The file writes on the falling edge, so the shared reset had only half a cycle to reach it.
 - `lB_queue.v`: the queue is full when the top bit of its count is set (the depth is a power of two), instead of a full compare.
+- `Exec.v`: the forwarding selects are registered (not just the matches), and the operand held after an instruction's first EX cycle is a fourth input of the same mux.
+- `ALU_top.v`, `Backend_top.v`: SLT and SLTU come from the adder's borrow. The sum and the borrow join the EX result in one last gate; all other results are collected before it. SRL and SRA share one shifter.
+- `Backend_top.v`: the register-number compares of the load-use check are made a cycle ahead, like the forwarding matches.
+- `icache_plus.v`, `I_bus.v`, `Fetch_ctrl.v`: the I-cache's tag compare is the last input of the PC and fetch enables. The valid bits are read with the request's index, without the state mux in front.
+- `dcache_pro.v`: the next-state flags and the data-valid flag are built from two tag results (any match, a match on a dirty way), with everything else collected first.
 
 ### Linker script
 
@@ -221,7 +230,7 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 
 ## Verification
 
-- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency [group]]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency. The `gs` group (run separately, as the testbench memory is full) covers the per-group k-skip and merged W bursts: X with whole, per-group and single dead columns, partial last groups, T over 128, K not a multiple of 4, an x_offset with no INT8 zero, and an FFN-like record → gather → group-skip chain. The `ffx` group covers the chain LayerNorm → small X buffer → FFN1 → X buffer → FFN2.
+- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency [group]]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency. The `gs` group (run separately, as the testbench memory is full) covers the per-group k-skip and merged W bursts: X with whole, per-group and single dead columns, partial last groups, T over 128, K not a multiple of 4, an x_offset with no INT8 zero, and an FFN-like record → gather → group-skip chain. The `ffx` group covers the chain LayerNorm → small X buffer → FFN1 → X buffer → FFN2. The `lnf` and `lnfx` groups cover the LayerNorm with fewer passes, with the constants of real and random LayerNorms, all cache cases, and jobs that fall back to the plain passes in between.
 - **Netlist simulation:** `Platform/hw/sim/netlist.sh` runs the same testbench on Vivado's synthesized netlist. It catches Verilog that simulates and synthesizes differently.
 - **Divider and ALU:** random tests against the RISC-V rules (divider, 40 000 cases with all corner operands) and against the previous ALU (2 million cases).
 - **CPU pipeline:** during development, the whole CPU (with its AXI bridges, a memory model with random latency and a UART model) runs a test program of branches, calls, loads and stores of every width, multiplies and divides. Its register-writeback trace is compared with the trace of the CPU before the timing changes, and its UART output with the same program compiled for the host. Simulation-only checks also compare the registered forwarding selects, the branch flush and the cache index against their direct forms every cycle.

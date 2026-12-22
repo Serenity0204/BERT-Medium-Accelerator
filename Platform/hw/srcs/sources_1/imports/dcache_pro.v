@@ -126,7 +126,10 @@ module dcache_pro(
 	wire vld_0,vld_1;
     wire match1 = vld_1 & (tag_i == tag_1);
     wire match0 = vld_0 & (tag_i == tag_0);
-	wire match = match0 | match1;
+	(* keep = "true" *) wire match;
+	assign match = match0 | match1;
+	(* keep = "true" *) wire dmatch;       // a match on a dirty way
+	assign dmatch = (match1 & dty_1) | (match0 & dty_0);
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
     assign hit_o = hit;
@@ -251,7 +254,7 @@ module dcache_pro(
 			IDLE :  if(clean_all_i)
 						ns = CL_SCAN;
 					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
+						ns = dmatch ? WM : IDLE;
 					end
 					else if(invalidate_i | hit | !comp_mode ) begin
 						ns = IDLE;
@@ -461,10 +464,7 @@ module dcache_pro(
 
     wire idl_f  = flush_i | writeback_i;
     wire idl_c  = clean_all_i;
-    wire dmatch = (match1 & dty_1) | (match0 & dty_0);
     // from IDLE: stays IDLE / goes to WM or RM (held) / goes to CL_SCAN (walk)
-    wire idle_stay = ~idl_c & (idl_f ? ~dmatch : (invalidate_i | ~comp_mode | match0 | match1));
-    wire idle_held = ~idl_c & ~(idl_f ? ~dmatch : (invalidate_i | ~comp_mode | match0 | match1));
     wire teq0 = tag_i == tag_0, teq1 = tag_i == tag_1;   // match = vld & teq
     wire e_dty = idle_r & ~idl_f & (invalidate_i | cpu_req_wr);
     wire e_inv = idle_r & ~idl_f & invalidate_i;
@@ -474,17 +474,31 @@ module dcache_pro(
                            (teq0 & vld_0 & e_dty) | (~idle_r & wr_dty_x[0])};
     wire [1:0] wr_vld_f = {(teq1 & vld_1 & (e_inv | e_fl1)) | (~idle_r & wr_vld_x[1]),
                            (teq0 & vld_0 & (e_inv | e_fl0)) | (~idle_r & wr_vld_x[0])};
+    wire e_st = idle_r & ~idl_f & ~invalidate_i & cpu_req_wr;
+    wire [1:0] cpu_wr_f = {(teq1 & vld_1 & e_st) | (~idle_r & cpu_wr_x[1]),
+                           (teq0 & vld_0 & e_st) | (~idle_r & cpu_wr_x[0])};
     wire do_lru_f = ((teq0 & vld_0) | (teq1 & vld_1)) & e_lru | (~idle_r & do_lru_x);
     wire dty_i_f  = idle_r ? (~invalidate_i & cpu_req_wr) : dty_i_x;   // matters only when wr_dty_f != 0
     wire vld_i_f  = idle_r ? 1'b0 : vld_i_x;
-    wire idle_n   = idle_r ? idle_stay : (ns_x == IDLE);
-    wire held_n   = idle_r ? idle_held :
+    // 95 MHz: the two tag results (any match, a dirty match) are single
+    // signals and everything else is collected first, so the state flags and
+    // data_vld are one gate after them.
+    (* keep = "true" *) wire e_stay = idle_r ? (~idl_c & ~idl_f & (invalidate_i | ~comp_mode))
+                                             : (ns_x == IDLE);
+    (* keep = "true" *) wire e_hit  = idle_r & ~idl_c & ~idl_f;              // stays on a match
+    (* keep = "true" *) wire e_fwb  = idle_r & ~idl_c & idl_f;               // stays unless dirty match
+    (* keep = "true" *) wire e_miss = idle_r & ~idl_c & ~idl_f & ~invalidate_i & comp_mode; // held unless match
+    wire idle_n   = e_stay | (e_hit & match) | (e_fwb & ~dmatch);
+    wire held_n   = idle_r ? ((e_miss & ~match) | (e_fwb & dmatch)) :
                     ((ns_x == WM) || (ns_x == WMEND) || (ns_x == RM) || (ns_x == RMEND) || (ns_x == RECOMP));
     wire walk_n   = idle_r ? idl_c : ((ns_x == CL_SCAN) || (ns_x == CL_WM) || (ns_x == CL_WMEND));
     wire recomp_n = idle_r ? 1'b0 : (ns_x == RECOMP);
+    // data_vld, the same way
+    (* keep = "true" *) wire v_one = idle_r ? (~idl_f & invalidate_i) : data_vld_x;
+    wire data_vld_f = v_one | (idle_r & ~idl_f & comp_mode & match) | (idle_r & idl_f & ~idl_c & ~dmatch);
 `ifndef SYNTHESIS
     always @(posedge clk) if (rst_n) begin
-        if (idle_n != (ns == IDLE) || recomp_n != (ns == RECOMP) ||
+        if (data_vld_f != data_vld || cpu_wr_f != cpu_wr || idle_n != (ns == IDLE) || recomp_n != (ns == RECOMP) ||
             held_n != ((ns == WM) || (ns == WMEND) || (ns == RM) || (ns == RMEND) || (ns == RECOMP)) ||
             walk_n != ((ns == CL_SCAN) || (ns == CL_WM) || (ns == CL_WMEND)) ||
             wr_dty_f != wr_dty || wr_vld_f != wr_vld || do_lru_f != do_lru ||
@@ -610,7 +624,7 @@ module dcache_pro(
 		if(!rst_n)
 			dcache_data_vld_o <= 0;
 		else
-			dcache_data_vld_o <= data_vld; 
+			dcache_data_vld_o <= data_vld_f; 
 	end
     
 
@@ -626,7 +640,7 @@ module dcache_pro(
         if(!rst_n)
             st_wr <= 2'b00;
         else
-            st_wr <= cpu_wr;
+            st_wr <= cpu_wr_f;
     end
     always@(posedge clk)begin
         st_idx  <= cache_idx_i;

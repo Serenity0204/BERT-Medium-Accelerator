@@ -110,6 +110,10 @@ module Exec(
     // ALU
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
+    ,output wire [31:0] ALU_sum_o   // ALU_o in parts, see ALU_top.v
+    ,output wire [31:0] ALU_other_o
+    ,output wire        ALU_is_sum_o
+    ,output wire        ALU_lt_o
     ,output wire [31:0] target_o   // branch/jump target, see below
     // Branch
     ,output wire        br_taken_o
@@ -215,76 +219,71 @@ PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .cle
 
 
 // Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-// The register-number compares are registered: each match bit is computed
-// one cycle ahead from the values the EX rs registers and the MEM/WB rd
-// registers will hold next.
+// The register-number compares are done one cycle ahead: each match bit is
+// computed from the values the EX rs registers and the MEM/WB rd registers
+// will hold next, and the select itself is registered.
 //  - EX's rs registers load rs*_i when en is high, else hold.
 //  - EX_MEM_Reg's rd loads MEM_rd_next_i when MEM_en_i is high, else holds.
 //  - The MEM/WB register is enabled every cycle (WB_en = 1), so its next rd
 //    is the current MEM_rd_i.
 // Clears are left out on purpose. A cleared EX is a bubble, which uses no
-// operand. A cleared MEM or WB register also has its reg_wr_en at 0, and the
-// forward select still checks reg_wr_en from the registers themselves.
-// The four candidates of each MEM match are computed from registers, so the
-// enables only drive the last mux.
+// operand. A cleared MEM or WB register also has its reg_wr_en at 0, which
+// is part of the match.
 function fwd_eq(input [4:0] rs, input [4:0] rd);
     fwd_eq = (rs == rd) && (rd != 5'd0);
 endfunction
-// The MEM match also includes the MEM register's reg_wr_en (its next value:
-// MEM_wr_next_i when MEM_en_i, else held), so the MEM select is one
-// registered bit and each forwarding mux is a single 6-input function.
-// The WB match includes the MEM/WB reg_wr_en the same way (that register loads
-// every cycle), which takes a LUT level off WB -> operand -> branch compare.
-// Replicated: each bit steers 32 forwarding muxes and the branch compare.
-(* max_fanout = 12 *) reg mq1, mq2, wq1, wq2;
-always @(posedge clk or negedge rst_n) begin
-    if (~rst_n) begin
-        mq1 <= 1'b0; mq2 <= 1'b0; wq1 <= 1'b0; wq2 <= 1'b0;
-    end else begin
-        mq1 <= MEM_en_i ? MEM_wr_next_i && (en ? fwd_eq(rs1_i, MEM_rd_next_i) : fwd_eq(rs1_o, MEM_rd_next_i))
-                        : MEM_reg_wr_en_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
-        mq2 <= MEM_en_i ? MEM_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_next_i) : fwd_eq(rs2_o, MEM_rd_next_i))
-                        : MEM_reg_wr_en_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
-        wq1 <= WB_wr_next_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
-        wq2 <= WB_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
-    end
-end
+// The MEM match includes the MEM register's reg_wr_en (its next value:
+// MEM_wr_next_i when MEM_en_i, else held), the WB match the MEM/WB
+// reg_wr_en. The four candidates of each MEM match are computed from
+// registers, so the enables only drive the last mux.
+wire mq1_n = MEM_en_i ? MEM_wr_next_i && (en ? fwd_eq(rs1_i, MEM_rd_next_i) : fwd_eq(rs1_o, MEM_rd_next_i))
+                      : MEM_reg_wr_en_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
+wire mq2_n = MEM_en_i ? MEM_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_next_i) : fwd_eq(rs2_o, MEM_rd_next_i))
+                      : MEM_reg_wr_en_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
+wire wq1_n = WB_wr_next_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
+wire wq2_n = WB_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
 
+wire [1:0] fwd1_sel_n, fwd2_sel_n;
 ForwardUnit m_Forward(
-    .MEM_match1(mq1), .MEM_match2(mq2), .MEM_reg_wr_en(1'b1),
-    .WB_match1(wq1),  .WB_match2(wq2),  .WB_reg_wr_en(1'b1),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
+    .MEM_match1(mq1_n), .MEM_match2(mq2_n), .MEM_reg_wr_en(1'b1),
+    .WB_match1(wq1_n),  .WB_match2(wq2_n),  .WB_reg_wr_en(1'b1),
+    .EX_fwd_sel1(fwd1_sel_n), .EX_fwd_sel2(fwd2_sel_n)
 );
 
-`ifdef FWD_CHECK
-// Simulation only: the registered matches must give the same selects as the
-// direct compares whenever EX holds a real instruction.
-always @(posedge clk) if (rst_n && pc_valid_o) begin
-    if (((MEM_reg_wr_en_i && fwd_eq(rs1_o, MEM_rd_i)) ? 2'd2 :
-         (WB_reg_wr_en_i && fwd_eq(rs1_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd1_sel ||
-        ((MEM_reg_wr_en_i && fwd_eq(rs2_o, MEM_rd_i)) ? 2'd2 :
-         (WB_reg_wr_en_i && fwd_eq(rs2_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd2_sel)
-        $display("FWD_MISMATCH t=%0t pc=%h rs1=%0d rs2=%0d mem_rd=%0d wb_rd=%0d sel=%0d/%0d",
-                 $time, pc_o, rs1_o, rs2_o, MEM_rd_i, WB_rd_i, EX_fwd1_sel, EX_fwd2_sel);
+// After an instruction's first cycle in EX its operands come from the held
+// copy: a fourth source in the same mux, so the WB value, which arrives late,
+// goes through one LUT, not a forwarding mux and then a hold mux.
+// SEL_HELD is selected exactly while `started` (below) is 1.
+localparam [1:0] SEL_HELD = 2'd3;
+wire started_n = !en && pc_valid_o && is_impl_o;
+// Replicated: each bit steers 32 forwarding muxes.
+(* max_fanout = 12 *) reg [1:0] EX_fwd1_sel, EX_fwd2_sel;
+always @(posedge clk or negedge rst_n) begin
+    if (~rst_n) begin
+        EX_fwd1_sel <= 2'd1; EX_fwd2_sel <= 2'd1;
+    end else begin
+        EX_fwd1_sel <= started_n ? SEL_HELD : fwd1_sel_n;
+        EX_fwd2_sel <= started_n ? SEL_HELD : fwd2_sel_n;
+    end
 end
-`endif
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
 
-// 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v)
+// 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v), 3 = held
+reg [31:0] held_fwd_data1, held_fwd_data2;
 reg [31:0] fwd1_r, fwd2_r;
 always @(*) begin
     case (EX_fwd1_sel)
         2'd0:    fwd1_r = wb_data_i;
         2'd2:    fwd1_r = MEM_fwd_data_i;
+        2'd3:    fwd1_r = held_fwd_data1;
         default: fwd1_r = reg_rd_data1_o;
     endcase
     case (EX_fwd2_sel)
         2'd0:    fwd2_r = wb_data_i;
         2'd2:    fwd2_r = MEM_fwd_data_i;
+        2'd3:    fwd2_r = held_fwd_data2;
         default: fwd2_r = reg_rd_data2_o;
     endcase
 end
@@ -316,8 +315,6 @@ always @(posedge clk or negedge rst_n) begin
 end
 assign EX_start_o = (!started) && (pc_valid_o && is_impl_o);
 
-reg [31:0] held_fwd_data1;
-reg [31:0] held_fwd_data2;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         held_fwd_data1 <= 32'd0;
@@ -328,8 +325,22 @@ always @(posedge clk or negedge rst_n) begin
     end
 end
 
-assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
-assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
+assign reg_fwd_data1_o = current_fwd_data1;
+assign reg_fwd_data2_o = current_fwd_data2;
+
+`ifdef FWD_CHECK
+// Simulation only: the registered selects must give the same choice as the
+// direct compares in an instruction's first EX cycle, and hold after it.
+always @(posedge clk) if (rst_n && pc_valid_o) begin
+    if (started ? (EX_fwd1_sel != SEL_HELD || EX_fwd2_sel != SEL_HELD) :
+        (((MEM_reg_wr_en_i && fwd_eq(rs1_o, MEM_rd_i)) ? 2'd2 :
+          (WB_reg_wr_en_i && fwd_eq(rs1_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd1_sel ||
+         ((MEM_reg_wr_en_i && fwd_eq(rs2_o, MEM_rd_i)) ? 2'd2 :
+          (WB_reg_wr_en_i && fwd_eq(rs2_o, WB_rd_i)) ? 2'd0 : 2'd1) != EX_fwd2_sel))
+        $display("FWD_MISMATCH t=%0t pc=%h rs1=%0d rs2=%0d mem_rd=%0d wb_rd=%0d sel=%0d/%0d",
+                 $time, pc_o, rs1_o, rs2_o, MEM_rd_i, WB_rd_i, EX_fwd1_sel, EX_fwd2_sel);
+end
+`endif
 // ====================================================================
 
 // ALU src
@@ -431,8 +442,13 @@ ALU_top m_ALU(
     .a(ALU_src1),
     .b(ALU_src2),
     .is_imm_i(ALU_sel2_o),
+    .rs1(reg_fwd_data1_o),
     
-    .out(ALU_o)
+    .out(ALU_o),
+    .sum_o(ALU_sum_o),
+    .other_o(ALU_other_o),
+    .is_sum_o(ALU_is_sum_o),
+    .lt_o(ALU_lt_o)
 );
 assign ALU_done = ALU_start;
 

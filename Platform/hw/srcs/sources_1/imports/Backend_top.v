@@ -68,6 +68,8 @@ module Backend_top (
 
 wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_target, EX_pc_out, EX_pc_p4_out;
+wire [31:0] ALU_sum, ALU_other;
+wire        ALU_is_sum, ALU_lt;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
 wire [31:0] EX_ras_predicted_pc_out;
@@ -360,12 +362,39 @@ always @(posedge clk) if (rst_n && ID_is_mem_op != (ID_pc_valid_out & (mem_wr_en
 // all, since nothing could reach EX while a mem op was in flight; the buffer
 // scheme's admission relaxation is exactly what can now put a genuinely
 // dependent instruction in front of EX.
-assign ID_reads_pending_load = ID_pc_valid_out & (
-    (EX_mem_rd_en_out & (EX_rd_out != 5'd0) &
-        ((decode_rs1 == EX_rd_out) | (decode_rs2 == EX_rd_out) | (decode_rs3 == EX_rd_out))) |
-    (MEM_mem_rd_en & (MEM_rd != 5'd0) &
-        ((decode_rs1 == MEM_rd) | (decode_rs2 == MEM_rd) | (decode_rs3 == MEM_rd)))
-);
+// 95 MHz: the register-number compares are made a cycle ahead (as Exec.v's
+// forwarding matches), so this is one gate in front of admit_stall -> queue
+// pop. The candidates:
+//  - ID's next instruction is the frontend's when ID_en, else the held one.
+//  - ID_en only comes with EX_en (a flush needs EX_done), so EX's next rd is
+//    then ID's decode_rd. Without ID_en, EX either holds or takes a bubble,
+//    and a bubble's mem_rd_en is 0, so EX_rd_out serves.
+//  - MEM's next rd is EX_MEM_Reg's input when MEM_en, else held.
+// Clears are left out: a cleared ID has ID_pc_valid_out = 0, a cleared EX or
+// MEM has mem_rd_en = 0.
+function hz_eq(input [31:0] inst, input [4:0] rd);
+    hz_eq = (rd != 5'd0) && (inst[19:15] == rd || inst[24:20] == rd || inst[31:27] == rd);
+endfunction
+wire [4:0] MEM_rd_src = buffer_valid ? pending_rd : EX_rd_out;
+wire hz_ex_n  = ID_en ? hz_eq(inst_i, decode_rd) : hz_eq(ID_inst_out, EX_rd_out);
+wire hz_mem_n = MEM_en ? (ID_en ? hz_eq(inst_i, MEM_rd_src) : hz_eq(ID_inst_out, MEM_rd_src))
+                       : (ID_en ? hz_eq(inst_i, MEM_rd)     : hz_eq(ID_inst_out, MEM_rd));
+reg hz_ex, hz_mem;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        hz_ex <= 1'b0; hz_mem <= 1'b0;
+    end else begin
+        hz_ex <= hz_ex_n; hz_mem <= hz_mem_n;
+    end
+end
+assign ID_reads_pending_load = ID_pc_valid_out &
+    ((EX_mem_rd_en_out & hz_ex) | (MEM_mem_rd_en & hz_mem));
+`ifndef SYNTHESIS
+always @(posedge clk) if (rst_n && ID_reads_pending_load != (ID_pc_valid_out & (
+        (EX_mem_rd_en_out & hz_eq(ID_inst_out, EX_rd_out)) |
+        (MEM_mem_rd_en & hz_eq(ID_inst_out, MEM_rd)))))
+    $display("HAZARD_MISMATCH t=%0t inst=%h", $time, ID_inst_out);
+`endif
 
 wire [31:0] wb_data_in, reg_data1_out, reg_data2_out;
 wire        WB_reg_wr_en_out;
@@ -412,6 +441,7 @@ Exec m_EX(
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
     .br_taken_o       (br_taken), .cmp_eq_o (EX_cmp_eq), .cmp_lt_o (EX_cmp_lt), .cmp_ltu_o (EX_cmp_ltu),
     .cmp_op_reg_o     (EX_cmp_op_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out), .target_o (EX_target),
+    .ALU_sum_o        (ALU_sum), .ALU_other_o      (ALU_other), .ALU_is_sum_o (ALU_is_sum), .ALU_lt_o (ALU_lt),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -440,19 +470,31 @@ wire EX_is_mem_op = EX_mem_rd_en_out || EX_mem_wr_en_out ||
 // reg_wr_en_i is forced off for that departure cycle (see below), and the
 // real mem result is picked up later, straight from MEM.v, by the wb_* mux
 // further down instead of ever passing through this register.
-reg [31:0] EX_result_r;
+// 95 MHz: the adder's sum and borrow come out of the carry chain late, after
+// forwarding. Everything else is collected first (EX_res_rest) and the ALU
+// parts are ORed in by one last gate, which also is the pending buffer's and
+// EX_MEM_Reg's input.
+reg [31:0] EX_res_x;             // results of the other units
+(* keep = "true" *) wire EX_res_is_sum = EX_reg_w_sel_out == 3'b001 && ALU_is_sum;
 always @(*) begin
     case (EX_reg_w_sel_out)
-        3'b000:  EX_result_r = EX_pc_p4_out;
-        3'b001:  EX_result_r = ALU_out;
-        3'b010:  EX_result_r = 32'b0; // mem: not ready yet at this cycle, see comment above
-        3'b011:  EX_result_r = csr_rd_data;
-        3'b101:  EX_result_r = bypass_out;
-        3'b110:  EX_result_r = MUL_DIV_out;
-        3'b111:  EX_result_r = NPU_out;
-        default: EX_result_r = 32'b0;
+        3'b000:  EX_res_x = EX_pc_p4_out;
+        3'b010:  EX_res_x = 32'b0; // mem: not ready yet at this cycle, see comment above
+        3'b011:  EX_res_x = csr_rd_data;
+        3'b101:  EX_res_x = bypass_out;
+        3'b110:  EX_res_x = MUL_DIV_out;
+        3'b111:  EX_res_x = NPU_out;
+        default: EX_res_x = 32'b0;   // ALU (merged below)
     endcase
 end
+(* keep = "true" *) wire [31:0] EX_res_rest;
+assign EX_res_rest = EX_res_x | ({32{EX_reg_w_sel_out == 3'b001}} & ALU_other);
+wire [31:0] EX_result_r = ({32{EX_res_is_sum}} & ALU_sum) | EX_res_rest |
+                          {31'b0, EX_reg_w_sel_out == 3'b001 && ALU_lt};
+`ifdef FWD_CHECK
+always @(posedge clk) if (rst_n && EX_reg_w_sel_out == 3'b001 && EX_result_r !== ALU_out)
+    $display("ALU_PARTS_MISMATCH t=%0t pc=%h", $time, EX_pc_out);
+`endif
 
 wire        MEM_pc_valid, MEM_is_impl;
 wire [31:0] MEM_pc_p4;
