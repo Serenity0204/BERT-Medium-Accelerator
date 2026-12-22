@@ -71,7 +71,7 @@ def start_vivado_server():
         fileevent $sock readable [list read_and_execute $sock]
     }}
 
-    socket -server handle_client {SERVER_PORT}
+    socket -server handle_client -myaddr 127.0.0.1 {SERVER_PORT}
     puts "SERVER_READY"
     vwait forever
     """

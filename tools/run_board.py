@@ -27,13 +27,20 @@ def main():
     log = open(a.log, "wb") if a.log else None
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         buf = ""
-        t0 = time.time()
+        t0 = opened = time.time()
         while "SYNC" not in buf:
             d = ser.read(ser.in_waiting or 1)
             if d:
                 buf += d.decode("utf-8", "replace")
             if time.time() - t0 > 120:
                 sys.exit("timeout waiting for SYNC (press reset?)")
+            # The bootloader sends SYNC once per reset. Opening the port resets
+            # the board, and SYNC can arrive before the input buffer is flushed.
+            if not d and time.time() - opened > 2:
+                ser.close()
+                time.sleep(0.5)
+                ser.open()
+                opened = time.time()
         if not upload.do_upload(a.bin):
             sys.exit("upload failed")
         ser.write(upload.BOOT_DONE)
