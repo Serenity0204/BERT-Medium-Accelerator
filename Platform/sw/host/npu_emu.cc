@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <vector>
 
 #include "software_cfu.h"
 
@@ -64,6 +65,8 @@ namespace
     {
         uint32_t w, bias;
         bool kmajor;
+        bool full;            // gathered rows kept at their own k
+        bool fetched[2048];   // the rows a full load fetched
     } wbuf[2];
     int8_t xbuf[128 * 2048];
     int x_rows;
@@ -72,6 +75,45 @@ namespace
     // k-skip state (CFG 15)
     bool sk_rec, sk_apply, sk_gs;
     bool x_from_load;   // the X buffer was written by a LOAD_X (group-skip bitmap valid)
+    bool sk_ffx, sk_full;
+    // small X buffer: rows a forwarding row job left there
+    int8_t xsmall[128 * 512];
+    int xs_rows;
+    int xs_K = -1;
+    // group-skip bitmap, one bit per (group of 16 rows, k), written by LOAD_X and ffx RUNs
+    bool gsbm[8][2048];
+    // the X buffer was written by ffx RUNs: which 16-column blocks, and their zero point
+    bool x_from_ffx;
+    bool ffx_blk[128];
+    int ffx_zp;
+
+    // Row 0 of a group writes the bit, the other rows only set it.
+    void gs_write(int t, int k, bool nonzero)
+    {
+        if ((t & 15) == 0 || nonzero) gsbm[t >> 4][k] = nonzero;
+    }
+
+    // ffn1 of an ffx RUN is not written. Its bytes are filled with a pattern, and
+    // a later NPU read that still finds the pattern there aborts.
+    struct Range
+    {
+        uint32_t lo, hi;
+    };
+    std::vector<Range> stale;
+    inline uint8_t poison(uint32_t a) { return static_cast<uint8_t>((a * 131u) ^ (a >> 8) ^ 0x5B); }
+    void check_read(uint32_t a, uint32_t n)
+    {
+        for (const Range& r : stale)
+        {
+            const uint32_t lo = std::max(a, r.lo), hi = std::min(a + n, r.hi);
+            int same = 0;
+            for (uint32_t p = lo; p < hi; ++p)
+            {
+                same = static_cast<uint8_t>(*P(p)) == poison(p) ? same + 1 : 0;
+                if (same == 8) { fprintf(stderr, "npu_emu: DDR read of a stale ffx output at 0x%x\n", p); abort(); }
+            }
+        }
+    }
     int sk_kfull, sk_blk;
     bool kmask[2048];
     int kmask_count;
@@ -87,6 +129,8 @@ namespace
         }
         sk_apply = (v & 4) != 0;
         sk_gs = (v & 8) != 0;
+        sk_ffx = (v & 16) != 0;
+        sk_full = (v & 32) != 0;
         sk_kfull = (v >> 16) & 0xFFF;
         sk_blk = 0;
     }
@@ -113,12 +157,23 @@ namespace
             if ((a & 3) || (stride & 3)) { fprintf(stderr, "npu_emu: k-skip X rows not word-aligned\n"); abort(); }
             kskip_index(K);
             for (int r = 0; r < rows; ++r)
+            {
+                check_read(a + r * stride, sk_kfull);
                 for (int k = 0; k < K; ++k) xbuf[r * K + k] = P(a + r * stride)[kept_index[k]];
+            }
         }
         else
         {
-            for (int r = 0; r < rows; ++r) memcpy(xbuf + r * K, P(a + r * stride), K);
+            for (int r = 0; r < rows; ++r)
+            {
+                check_read(a + r * stride, K);
+                memcpy(xbuf + r * K, P(a + r * stride), K);
+            }
         }
+        const int32_t xo = sext(cfg[4], 10);   // as configured at the load
+        for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < K; ++k) gs_write(r, k, xbuf[r * K + k] + xo != 0);
+        x_from_ffx = false;
         x_rows = rows;
         x_K = K;
         x_from_load = true;
@@ -133,60 +188,135 @@ namespace
         const int32_t zp = static_cast<int32_t>(cfg[8]), amin = static_cast<int32_t>(cfg[9]),
                       amax = static_cast<int32_t>(cfg[10]);
         const WBuf& wb = wbuf[buf];
-        if (T > x_rows) { fprintf(stderr, "npu_emu: RUN T=%d > X rows %d\n", T, x_rows); abort(); }
-        if (K != x_K) { fprintf(stderr, "npu_emu: RUN K=%d but the X buffer holds rows of %d\n", K, x_K); abort(); }
-        if (sk_apply)
+        // X: the small buffer (ffx) or the big one
+        const int8_t* xb = xbuf;
+        if (sk_ffx)
+        {
+            if (T > xs_rows || K != xs_K)
+            {
+                fprintf(stderr, "npu_emu: ffx RUN T=%d K=%d, small X buffer holds %d rows of %d\n", T, K, xs_rows, xs_K);
+                abort();
+            }
+            if (cols != 16 || T > 128) { fprintf(stderr, "npu_emu: ffx RUN cols=%d T=%d\n", cols, T); abort(); }
+            xb = xsmall;
+        }
+        else
+        {
+            if (T > x_rows) { fprintf(stderr, "npu_emu: RUN T=%d > X rows %d\n", T, x_rows); abort(); }
+            if (K != x_K) { fprintf(stderr, "npu_emu: RUN K=%d but the X buffer holds rows of %d\n", K, x_K); abort(); }
+            if (x_from_ffx)
+            {
+                for (int i = 0; i < 128; ++i)
+                    if (!ffx_blk[i]) { fprintf(stderr, "npu_emu: RUN on ffx rows, block %d never written\n", i); abort(); }
+                if (sk_gs && -xo != ffx_zp) { fprintf(stderr, "npu_emu: group skip with x_off %d, ffx zp %d\n", xo, ffx_zp); abort(); }
+            }
+        }
+        const bool skip_groups = sk_gs && !sk_ffx;
+        if (sk_full && sk_apply)
+        {
+            if (!wb.full) { fprintf(stderr, "npu_emu: RUN in full mode without a full W load\n"); abort(); }
+            if (K != sk_kfull) { fprintf(stderr, "npu_emu: full mode with K=%d, kfull=%d\n", K, sk_kfull); abort(); }
+        }
+        else if (sk_apply)
         {
             if ((wb.w & 3) || (ws & 3)) { fprintf(stderr, "npu_emu: k-skip W must be aligned\n"); abort(); }
             kskip_index(K);
         }
-        if (sk_gs && !x_from_load) { fprintf(stderr, "npu_emu: group skip without a LOAD_X\n"); abort(); }
-        // MAC cycles: the array takes two k per cycle. Per group of 16 rows,
-        // ceil(K / 2); with group skip, the k where some row has x + x_offset
-        // != 0, two per cycle within each word of four k (the last word runs at
-        // least one), plus a few cycles.
+        if (skip_groups && !x_from_load && !x_from_ffx)
+        {
+            fprintf(stderr, "npu_emu: group skip without a LOAD_X\n");
+            abort();
+        }
+        const bool full = sk_full && sk_apply;
+        // The k each group runs over: all of them, or with group skip the ones
+        // whose bitmap bit is set, plus 4 * (k4 - 1) if the last word has none.
+        // MAC cycles: two k per cycle within a word of four; the group-skip scan
+        // reads eight k per cycle; the drain takes eight cycles per row.
+        std::vector<int> ks[8];
         uint64_t mac = 0;
         for (int g0 = 0; g0 < T; g0 += 16)
         {
+            std::vector<int>& S = ks[g0 >> 4];
             int n = (K + 1) / 2;
-            if (sk_gs)
+            if (skip_groups)
             {
                 n = 0;
                 for (int k0 = 0; k0 < K; k0 += 4)
                 {
                     int bits = 0;
                     for (int k = k0; k < std::min(K, k0 + 4); ++k)
-                    {
-                        bool any = false;
-                        for (int t = g0; t < std::min(T, g0 + 16) && !any; ++t) any = xbuf[t * K + k] + xo != 0;
-                        bits += any;
-                    }
-                    if (bits == 0 && k0 + 4 >= K) bits = 1;
+                        if (gsbm[g0 >> 4][k]) { S.push_back(k); ++bits; }
+                    if (bits == 0 && k0 + 4 >= K) { S.push_back(k0); bits = 1; }
                     n += (bits + 1) / 2;
                 }
-                n += 4;
+                n = std::max(n, (K + 7) / 8) + 4;
             }
-            mac += static_cast<uint64_t>(n);
+            else
+            {
+                for (int k = 0; k < K; ++k) S.push_back(k);
+            }
+            mac += static_cast<uint64_t>(std::max(n, 8 * std::min(16, T - g0)));
         }
         const int blk = sk_blk++;
-        if (sk_rec && blk >= 128) { fprintf(stderr, "npu_emu: k-skip recording past 128 RUNs\n"); abort(); }
+        if ((sk_rec || sk_ffx) && blk >= 128) { fprintf(stderr, "npu_emu: recording past 128 RUNs\n"); abort(); }
+        if (sk_ffx)
+        {
+            if (blk == 0)
+            {
+                std::fill_n(ffx_blk, 128, false);
+                ffx_zp = zp;
+                x_rows = T;
+            }
+            if (T != x_rows || zp != ffx_zp) { fprintf(stderr, "npu_emu: ffx RUNs differ in T or zp\n"); abort(); }
+            ffx_blk[blk] = true;
+            x_K = 2048;
+            x_from_ffx = true;
+            x_from_load = false;
+            const uint32_t end = out + (T - 1) * os + 16;
+            for (int t = 0; t < T; ++t)
+                for (int c = 0; c < 16; ++c)
+                {
+                    const uint32_t p = out + t * os + c;
+                    *P(p) = static_cast<int8_t>(poison(p));
+                }
+            bool known = false;
+            for (const Range& r : stale) known = known || (r.lo == out && r.hi == end);
+            if (!known) stale.push_back({out, end});
+        }
         for (int c = 0; c < cols; ++c)
         {
             const int32_t bias = wb.bias ? reinterpret_cast<const int32_t*>(P(wb.bias))[c] : 0;
+            // the W buffer's column c by buffer index; rows a full load did not
+            // fetch hold garbage
+            static int8_t wv[2048];
+            for (int k = 0; k < K; ++k)
+            {
+                if (full && !wb.fetched[k])
+                {
+                    wv[k] = static_cast<int8_t>(k * 37 + c * 11 + 93);
+                    continue;
+                }
+                const int kk = sk_apply && !full ? kept_index[k] : k;
+                wv[k] = wb.kmajor ? P(wb.w)[kk * ws + c] : P(wb.w)[c * ws + kk];
+            }
             for (int t = 0; t < T; ++t)
             {
                 int32_t acc = bias;
-                const int8_t* x = xbuf + t * K;
-                for (int k = 0; k < K; ++k)
-                {
-                    const int kk = sk_apply ? kept_index[k] : k;
-                    const int8_t w = wb.kmajor ? P(wb.w)[kk * ws + c] : P(wb.w)[c * ws + kk];
-                    acc += (x[k] + xo) * (w + wo);
-                }
+                const int8_t* x = xb + t * K;
+                for (int k : ks[t >> 4]) acc += (x[k] + xo) * (wv[k] + wo);
                 int32_t o = mbqm(acc, mult, shift) + zp;
                 o = std::min(std::max(o, amin), amax);
-                P(out)[t * os + c] = static_cast<int8_t>(o);
-                if (sk_rec && static_cast<int8_t>(o) != static_cast<int8_t>(zp) && !kmask[16 * blk + c])
+                const bool nonzero = static_cast<int8_t>(o) != static_cast<int8_t>(zp);
+                if (sk_ffx)
+                {
+                    xbuf[t * 2048 + 16 * blk + c] = static_cast<int8_t>(o);
+                    gs_write(t, 16 * blk + c, nonzero);
+                }
+                else
+                {
+                    P(out)[t * os + c] = static_cast<int8_t>(o);
+                }
+                if (sk_rec && nonzero && !kmask[16 * blk + c])
                 {
                     kmask[16 * blk + c] = true;
                     ++kmask_count;
@@ -200,12 +330,14 @@ namespace
         uint64_t load;
         if (wb.kmajor && ws == 16)
         {
-            int bursts = 0, rows = 0, n = 0;
-            for (int i = 0; i < K; ++i)
+            int bursts = 0, rows = 0, n = 0, prev = -9;
+            const int count = full ? 2048 : K;
+            for (int i = 0; i < count; ++i)
             {
-                const int k = sk_apply ? kept_index[i] : i;
-                const int prev = i ? (sk_apply ? kept_index[i - 1] : i - 1) : -9;
+                if (full && !wb.fetched[i]) continue;
+                const int k = sk_apply && !full ? kept_index[i] : i;
                 const int step = k - prev;
+                prev = k;
                 if ((step == 1 || step == 2) && n + step <= 64) { n += step; rows += step; }
                 else { ++bursts; n = 1; ++rows; }
             }
@@ -321,6 +453,7 @@ namespace
         const int as = cfg[12] & 0xFFFF, bs = cfg[12] >> 16, os = cfg[13] & 0xFFFF;
         const int rows = cfg[14] & 0xFF, words = (cfg[14] >> 8) & 0xFF, slot = (cfg[14] >> 16) & 7;
         const bool fwd = (cfg[14] >> 19) & 1;
+        const bool small = (cfg[14] >> 20) & 1;
         if (fwd && (job == 2 || rows > 128 || words > 128))
         {
             fprintf(stderr, "npu_emu: X forwarding with job %d rows %d words %d\n", job, rows, words);
@@ -335,6 +468,9 @@ namespace
         }
         for (int r = 0; r < rows; ++r)
         {
+            const uint32_t n_in = job == 2 ? words : 4 * words;
+            check_read(as == 0xFFFF ? a + a_off[r & 127] : a + r * as, n_in);
+            if (job == 0 || job == 3) check_read(b + r * bs, n_in);
             int8_t* out = P(o + r * os);
             if (job == 0)
             {
@@ -425,13 +561,35 @@ namespace
                 g_npu_cycles += 3 * n + 60;
             }
         }
-        if (fwd)
+        if (fwd && small)
         {
+            for (int r = 0; r < rows; ++r) memcpy(xsmall + r * 4 * words, P(o + r * os), 4 * words);
+            xs_rows = rows;
+            xs_K = 4 * words;
+        }
+        else if (fwd)
+        {
+            x_from_ffx = false;
             // the output rows become the X operand of the next RUN (K = 4 * words)
             for (int r = 0; r < rows; ++r) memcpy(xbuf + r * 4 * words, P(o + r * os), 4 * words);
             x_rows = rows;
             x_K = 4 * words;
             x_from_load = false;
+        }
+    }
+
+    // The rows a full LOAD_W fetches: the k-mask at the load.
+    void lw(int buf, uint32_t a, uint32_t b, bool kmajor)
+    {
+        WBuf& w = wbuf[buf];
+        w.w = a;
+        w.bias = b;
+        w.kmajor = kmajor;
+        w.full = sk_full && sk_apply && kmajor;
+        if (w.full)
+        {
+            if ((cfg[2] & 0xFFFF) != 16 || (a & 15)) { fprintf(stderr, "npu_emu: full W load needs merged bursts\n"); abort(); }
+            std::copy_n(kmask, 2048, w.fetched);
         }
     }
 } // namespace
@@ -462,7 +620,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
             lx(a, b);
         return 0;
     case 2:
-        wbuf[funct7 & 1] = WBuf{a, b, (funct7 & 2) != 0};
+        lw(funct7 & 1, a, b, (funct7 & 2) != 0);
         return 0;
     case 3: run(funct7 & 1, a, static_cast<int>(b & 31)); return 0;
     case 4:

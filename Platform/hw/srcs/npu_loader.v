@@ -22,6 +22,21 @@
 // kept rows is fetched too and discarded, longer gaps end the burst. Each
 // burst then costs one AXI transaction instead of one per row.
 //
+// The walk decides from registers only (timing): the k-mask word of row ar_k is
+// held shifted so that bit 0 is ar_k (mw), the next word is read ahead (mw_nx;
+// every step that leaves a word lands on the first bit of the next one), and
+// ar_left counts the rows down for the end tests.
+//
+// With full (CFG 15 bit 5; with skip, in a merged mode 2 load), a kept row is stored at its
+// own k instead of k'. Rows that are not fetched keep stale W bytes. The result
+// stays exact: the array uses these loads after ffx RUNs (npu_core), where the
+// k-mask and the group-skip bitmap come from the same output bytes, so a k
+// with a clear mask bit has x + x_off = 0 in every row of every group, and
+// each product (x + x_off) * (w + w_off) there is zero for any w. The core
+// still adds such a k (without group skip, or as k = 4 * (k4 - 1) of a group
+// with nothing set in its last word), with the offset terms |S|, rx and cw
+// summed over the same k and W bytes as the products.
+//
 // Mode 0 also reports, per X buffer write, whether the byte differs from
 // -x_off (gs_*): the core keeps one bit per (16-row group, k) that is set
 // when any row of the group has a nonzero x + x_off there.
@@ -41,6 +56,7 @@ module npu_loader (
     input [31:0] bias_addr,
     input [9:0] k4,
     input skip,
+    input full,
     input signed [9:0] xoff,
     output [6:0] mask_addr,
     input [15:0] mask_data,
@@ -85,7 +101,6 @@ module npu_loader (
     reg active;
     reg [1:0] m_mode;
     reg m_buf;
-    reg [11:0] m_rows;
     reg [15:0] m_stride;
     reg [11:0] m_len;
     reg [31:0] m_bias;
@@ -93,6 +108,7 @@ module npu_loader (
     reg m_skip;
     reg m_gather;
     reg m_merge;                     // mode 2, contiguous 16-byte rows: merged bursts
+    reg m_full;                      // merged gather: rows stay at their own k
     reg [7:0] m_zero;                // x byte equal to -x_off
     reg m_zero_ok;                   // -x_off is an INT8 value
 
@@ -138,25 +154,29 @@ module npu_loader (
     end
 
     // gather: is row ar_k kept, and are ar_k..ar_k+3 all dropped
-    assign mask_addr_b = ar_k[10:4];
-    wire g_bit = mask_data_b[ar_k[3:0]];
-    // The end-of-rows compares for a step of 1 and of 4 depend only on ar_k
-    // and m_rows, so they run in parallel with the mask lookup, which then
-    // only picks one. (ar_k + g_step >= m_rows after the lookup put an adder
-    // and a comparator behind the mask RAM read.)
-    wire [12:0] ar_k1 = {1'b0, ar_k} + 13'd1;
-    wire [12:0] ar_k4 = {1'b0, ar_k} + 13'd4;
-    wire end1_eq = ar_k1 == {1'b0, m_rows};
-    wire end1_ge = ar_k1 >= {1'b0, m_rows};
-    wire end4_ge = ar_k4 >= {1'b0, m_rows};
-    wire g_quad_clear = ar_k[1:0] == 2'd0 && mask_data_b[4 * ar_k[3:2] +: 4] == 4'd0 &&
-                        ar_k4 <= {1'b0, m_rows};
+    reg [15:0] mw, mw_nx;            // mask bits from ar_k up, and the next word
+    reg prime;                       // first cycle of a gather: fetch word 0
+    reg [11:0] ar_left;              // m_rows - ar_k
+    assign mask_addr_b = ar_k[10:4] + {6'd0, !prime};
+    wire g_bit = mw[0];
+    wire end1_eq = ar_left == 12'd1;
+    wire end1_ge = ar_left[11:1] == 11'd0;
+    wire end4_ge = ar_left[11:2] == 10'd0 || ar_left == 12'd4;
+    wire g_quad_clear = ar_k[1:0] == 2'd0 && mw[3:0] == 4'd0 && (ar_left[11:2] != 10'd0);
     wire [11:0] g_step = g_quad_clear ? 12'd4 : 12'd1;
-    // Both next row addresses are added in parallel with the mask lookup.
+    // mw and ar_left after a step of 1, 2 or 4 rows
+    wire [15:0] mw1 = ar_k[3:0] == 4'd15 ? mw_nx : {1'b0, mw[15:1]};
+    wire [15:0] mw2 = ar_k[3:0] == 4'd14 ? mw_nx : {2'b0, mw[15:2]};
+    wire [15:0] mw4 = ar_k[3:0] == 4'd12 ? mw_nx : {4'b0, mw[15:4]};
+    wire [11:0] left1 = ar_left - 12'd1;
+    wire [11:0] left2 = ar_left - 12'd2;
+    wire [11:0] left4 = ar_left - 12'd4;
+    // Both next row addresses are added in parallel with the mask test.
     wire [31:0] ar_addr_p1 = ar_row_addr + {16'd0, m_stride};
     wire [31:0] ar_addr_p4 = ar_row_addr + {14'd0, m_stride, 2'b00};
     wire g_skip_now = m_gather && phase == PH_ROWS && !g_bit;
     wire rows_end = g_skip_now ? (g_quad_clear ? end4_ge : end1_ge) : end1_eq;
+    always @(posedge clk) mw_nx <= mask_data_b;
 
     // Merged walk (m_merge). A run of rows [r_k0, ar_k) is open; it grows by
     // one kept row, or by a dropped row and the kept row after it (same mask
@@ -167,8 +187,8 @@ module npu_loader (
     reg [6:0] r_n;
     reg [7:0] ar_pg;
     wire mg_keep = !m_gather || g_bit;
-    wire mg_keep1 = !m_gather || (ar_k[3:0] != 4'hF && mask_data_b[ar_k[3:0] + 4'd1]);
-    wire mg_end = ar_k == m_rows;
+    wire mg_keep1 = !m_gather || (ar_k[3:0] != 4'hF && mw[1]);
+    wire mg_end = ar_left == 12'd0;
     wire mg_ext1 = mg_keep && r_n != 7'd64 && ar_pg != 8'd0;
     wire mg_ext2 = !mg_keep && mg_keep1 && !end1_ge && r_n < 7'd63 && ar_pg != 8'd0 && ar_pg != 8'hFF;
     wire mg_slot = !arvalid_r && count < FD - 1;
@@ -218,7 +238,6 @@ module npu_loader (
                 active <= 1;
                 m_mode <= mode;
                 m_buf <= wbuf;
-                m_rows <= rows;
                 m_stride <= stride;
                 m_len <= rowlen;
                 m_bias <= bias_addr;
@@ -226,9 +245,12 @@ module npu_loader (
                 m_skip <= skip && (mode == 2'd0 || mode == 2'd1);
                 m_gather <= skip && mode == 2'd2;
                 m_merge <= mode == 2'd2 && stride == 16'd16 && base[3:0] == 4'd0;
+                m_full <= full && skip && mode == 2'd2 && stride == 16'd16 && base[3:0] == 4'd0;
                 m_zero <= 8'd0 - xoff[7:0];
                 m_zero_ok <= xoff >= -10'sd127 && xoff <= 10'sd128;
                 r_open <= 0;
+                prime <= skip && mode == 2'd2;
+                ar_left <= rows;
                 ar_pg <= base[11:4];
                 phase <= PH_ROWS;
                 ar_row <= 0;
@@ -245,7 +267,10 @@ module npu_loader (
                 // araddr_r/arlen_r/stage_full, so the walk can move on while
                 // arvalid_r is high, and calc_ok is set again by the time the
                 // handshake completes.
-                if (m_merge && phase == PH_ROWS) begin
+                if (prime) begin
+                    prime <= 0;
+                    mw <= mask_data_b;
+                end else if (m_merge && phase == PH_ROWS) begin
                     if (mg_end || (r_open && !mg_ext1 && !mg_ext2)) begin
                         // close the open run (one burst), or finish the rows
                         if (r_open) begin
@@ -271,10 +296,14 @@ module npu_loader (
                         if (mg_ext1) begin
                             r_n <= r_n + 7'd1;
                             ar_k <= ar_k + 12'd1;
+                            mw <= mw1;
+                            ar_left <= left1;
                             ar_pg <= ar_pg + 8'd1;
                         end else begin
                             r_n <= r_n + 7'd2;
                             ar_k <= ar_k + 12'd2;
+                            mw <= mw2;
+                            ar_left <= left2;
                             ar_pg <= ar_pg + 8'd2;
                         end
                     end else if (mg_keep) begin
@@ -284,9 +313,13 @@ module npu_loader (
                         r_n <= 7'd1;
                         ar_row <= ar_row + 12'd1;
                         ar_k <= ar_k + 12'd1;
+                        mw <= mw1;
+                        ar_left <= left1;
                         ar_pg <= ar_pg + 8'd1;
                     end else begin
                         ar_k <= ar_k + g_step;
+                        mw <= g_quad_clear ? mw4 : mw1;
+                        ar_left <= g_quad_clear ? left4 : left1;
                         ar_pg <= ar_pg + g_step[7:0];
                     end
                 end else if (phase != PH_DONE && g_skip_now) begin
@@ -300,6 +333,8 @@ module npu_loader (
                         end
                     end else begin
                         ar_k <= ar_k + g_step;
+                        mw <= g_quad_clear ? mw4 : mw1;
+                        ar_left <= g_quad_clear ? left4 : left1;
                         ar_row_addr <= g_quad_clear ? ar_addr_p4 : ar_addr_p1;
                     end
                 end else if (!arvalid_r && phase != PH_DONE && count < FD - 1 && calc_ok) begin
@@ -320,6 +355,8 @@ module npu_loader (
                         end else begin
                             ar_row <= ar_row + 12'd1;
                             ar_k <= ar_k + 12'd1;
+                            mw <= mw1;
+                            ar_left <= left1;
                             ar_row_addr <= ar_addr_p1;
                             if (ar_row[3:0] == 4'd15) ar_grp <= ar_grp + {2'd0, m_k4};
                         end
@@ -387,7 +424,7 @@ module npu_loader (
         t_rdata <= s_rdata;
         t_rresp <= s_rresp;
         t_bias <= s_bias;
-        t_row <= s_row;
+        t_row <= m_full ? s_korig : s_row;
         t_grp <= s_grp;
         t_mis <= s_mis;
         t_widx <= s_widx;
@@ -418,7 +455,7 @@ module npu_loader (
     reg [11:0] kc;
     wire [11:0] kc_cur = t_widx == 11'd0 ? 12'd0 : kc;
     wire [11:0] t_prow = t_row + kc_cur;
-    wire [11:0] w_row = m_merge ? t_prow : t_row;
+    wire [11:0] w_row = (m_merge && !m_full) ? t_prow : t_row;
     wire w_ok = !m_merge || t_keep;
     // group-skip bits: one more stage behind the X write (x_data holds the bytes)
     reg [3:0] u_ok;

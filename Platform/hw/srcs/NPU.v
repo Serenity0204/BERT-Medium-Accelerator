@@ -20,15 +20,24 @@
 // k-major W loads fetch only the rows whose bit is set (of bits[27:16] rows). A
 // write also restarts the RUN count of the recording. Bit 3 makes each RUN skip,
 // per group of 16 rows, the k where x + x_off is zero in every row of the group
-// (from the bitmap the last LOAD_X wrote; not for X rows a row job forwarded).
+// (from the bitmap the last LOAD_X or ffx RUNs wrote; not for X rows a row job
+// forwarded). Bit 4 (ffx): RUNs read X from the small buffer (rows a row job
+// forwarded there) and write their results into the X buffer and that bitmap,
+// as X rows of K = 2048 (output column 16i + c of RUN i since the write), not
+// to memory; the next RUNs, after another CFG 15 write, use them as X with
+// x_off = -(output zero point). See npu_core. Bit 5 (full): a k-major LOAD_W
+// that gathers (bit 2) stores each kept row at its own k, not packed, so W
+// loads with K = kfull can follow an ffx RUN without knowing the kept count.
+// It needs the merged bursts (stride 16, aligned address).
 // A k-major LOAD_W with W stride 16 (and a 16-byte-aligned address) fetches
 // runs of rows in single bursts.
 //
-// CFG register 14 holds {fwd[19], slot[18:16], words[15:8], rows[7:0]} for
-// row-unit jobs. With fwd set, an EW, LN or ADD+LN job also writes each
+// CFG register 14 holds {small[20], fwd[19], slot[18:16], words[15:8], rows[7:0]}
+// for row-unit jobs. With fwd set, an EW, LN or ADD+LN job also writes each
 // output row r into the X buffer as a GEMM X row of K = 4 * words (group
 // r / 16, lane r % 16), and marks X ready: the next RUN may use it without a
-// LOAD_X. Needs rows <= 128 and words <= 128.
+// LOAD_X. Needs rows <= 128 and words <= 128. With small also set, the rows go
+// to the small X buffer (64 KB, 8 groups x 128 words) instead, for ffx RUNs.
 //   6 EW_CFG rs1 = value, rs2 = {slot[6:4], field[3:0]}
 //   7 EW     funct7[3] = 0: push four INT8 pairs rs1, rs2 into slot funct7[2:0]
 //            funct7[3] = 1: pop the oldest four INT8 results
@@ -129,7 +138,8 @@ module NPU (
     reg [7:0] cfg_row_rows, cfg_row_words;
     reg [2:0] cfg_row_slot;
     reg cfg_row_fwd;               // row unit: also write output rows into the X buffer
-    reg sk_rec, sk_apply, sk_gs;
+    reg cfg_row_sm;                // ... the small one
+    reg sk_rec, sk_apply, sk_gs, sk_ffx, sk_full;
     reg [11:0] cfg_kfull;
     reg sk_clear, sk_reset;
     wire [6:0] km_addr, km_addr_b;
@@ -182,8 +192,9 @@ module NPU (
     reg [31:0] core_out;
     reg [4:0] core_vc;
 
-    // X buffer writes come from the loader (X loads) or the row unit (forwarded
-    // output rows); the two never write in the same cycle.
+    // X buffer writes come from the loader (X loads), the row unit (forwarded
+    // output rows) or, inside the core, the drain of an ffx RUN; no two write in
+    // the same cycle. Forwarded rows go to the small buffer with cfg_row_sm.
     wire [63:0] ld_x_we;
     wire [47:0] ld_x_waddr;
     wire [31:0] ld_x_wdata;
@@ -191,7 +202,8 @@ module NPU (
     wire [3:0] fx_lane;
     wire [11:0] fx_addr;
     wire [31:0] fx_data;
-    wire [15:0] fx_lane_we = fx_we ? (16'd1 << fx_lane) : 16'd0;
+    wire [15:0] fx_lane_we = (fx_we && !cfg_row_sm) ? (16'd1 << fx_lane) : 16'd0;
+    wire [15:0] xs_we = (fx_we && cfg_row_sm) ? (16'd1 << fx_lane) : 16'd0;
     wire [63:0] x_we = ld_x_we | {4{fx_lane_we}};
     wire [47:0] x_waddr = fx_we ? {4{fx_addr}} : ld_x_waddr;
     wire [31:0] x_wdata = fx_we ? fx_data : ld_x_wdata;
@@ -243,7 +255,7 @@ module NPU (
         .stride(row_mode ? 16'd0 : ld_stride),
         .rowlen(row_mode ? rowu_ld_len : ld_len),
         .bias_addr(row_mode ? 32'd0 : ld_bias), .k4(cfg_k4),
-        .skip(sk_apply && !row_mode), .xoff(cfg_xoff), .mask_addr(km_addr), .mask_data(km_data),
+        .skip(sk_apply && !row_mode), .full(sk_full), .xoff(cfg_xoff), .mask_addr(km_addr), .mask_data(km_data),
         .mask_addr_b(km_addr_b), .mask_data_b(km_data_b),
         .busy(ld_busy), .err_pulse(ld_err),
         .araddr(M_AXI_ARADDR), .arlen(M_AXI_ARLEN), .arvalid(M_AXI_ARVALID),
@@ -265,6 +277,7 @@ module NPU (
         .zp(cfg_zp), .amin(cfg_amin), .amax(cfg_amax),
         .running(core_running), .run_done(run_done), .done_buf(done_buf), .idle(core_idle),
         .x_we(x_we), .x_waddr(x_waddr), .x_wdata(x_wdata),
+        .ffx(sk_ffx), .xs_we(xs_we), .xs_waddr(fx_addr[9:0]), .xs_wdata(fx_data),
         .w_sel(w_sel), .w_we(w_we), .w_waddr(w_waddr), .w_wdata(w_wdata),
         .bias_we(bias_we), .bias_sel(bias_sel), .bias_idx(bias_idx), .bias_data(bias_data),
         .bias_clear(bias_clear), .clear_sel(clear_sel),
@@ -335,8 +348,10 @@ module NPU (
     always @* begin
         case (h_op)
             OP_CFG: can_go = units_idle;
+            // (an ffx RUN's drain also writes the X buffer)
             OP_LX: can_go = h_row ? units_idle
-                              : !ld_busy && !ld_start && !core_running && !core_start && row_idle;
+                              : !ld_busy && !ld_start && !core_running && !core_start && row_idle &&
+                                (!sk_ffx || core_idle);
             OP_LW: can_go = !ld_busy && !ld_start && !wbusy[h_buf] && row_idle;
             OP_RUN: can_go = !core_running && !core_start && wready[h_buf] && x_ready && !ld_start &&
                              row_idle;
@@ -387,6 +402,9 @@ module NPU (
             cfg_row_rows <= 8'd1;
             cfg_row_words <= 8'd1;
             cfg_row_fwd <= 1'b0;
+            cfg_row_sm <= 1'b0;
+            sk_ffx <= 0;
+            sk_full <= 0;
             sk_rec <= 0;
             sk_apply <= 0;
             sk_gs <= 0;
@@ -485,12 +503,14 @@ module NPU (
                         4'd11: cfg_row_o <= h_rs1;
                         4'd12: {cfg_row_bs, cfg_row_as} <= h_rs1;
                         4'd13: cfg_row_os <= h_rs1[15:0];
-                        4'd14: {cfg_row_fwd, cfg_row_slot, cfg_row_words, cfg_row_rows} <= h_rs1[19:0];
+                        4'd14: {cfg_row_sm, cfg_row_fwd, cfg_row_slot, cfg_row_words, cfg_row_rows} <= h_rs1[20:0];
                         4'd15: begin
                             sk_rec <= h_rs1[0];
                             sk_clear <= h_rs1[1];
                             sk_apply <= h_rs1[2];
                             sk_gs <= h_rs1[3];
+                            sk_ffx <= h_rs1[4];
+                            sk_full <= h_rs1[5];
                             cfg_kfull <= h_rs1[27:16];
                             sk_reset <= 1;
                         end

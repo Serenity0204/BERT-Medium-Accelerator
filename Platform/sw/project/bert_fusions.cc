@@ -1167,11 +1167,13 @@ namespace
     // `sum` and the LayerNorm from it.
     TfLiteStatus RunAddLn(TfLiteContext* ctx, const LayerNormData& d, const ArithmeticParams& add, int slot,
                           const int8_t* const* a_rows, const int8_t* a, int a_stride, const int8_t* b,
-                          int8_t* sum, int8_t* output, int rows, bool tables_loaded = false)
+                          int8_t* sum, int8_t* output, int rows, bool tables_loaded = false,
+                          bool x_small = false)
     {
         if (!tables_loaded) LoadLn(d);
         // The output rows also go to the NPU's X buffer: the next GEMM on them
-        // skips its X load (npu_x_resident).
+        // skips its X load (npu_x_resident). With x_small they go to the small
+        // buffer, for an ffx GEMM (not with gathered A rows).
         if (a_rows)
         {
             // gathered A rows: offsets from the lowest row address
@@ -1188,7 +1190,7 @@ namespace
         }
         else
         {
-            TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true));
+            TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true, x_small));
         }
         const uint32_t flags = npu_wait_flags();
         TF_LITE_ENSURE(ctx, (flags & ~kNpuErrLnInverse) == 0);
@@ -1520,27 +1522,17 @@ namespace
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, R, kWidth, kWidth)));
             PHASE(8);
         }
+        // The FFN pair can stay on chip (ffx): FFN1 reads LayerNorm 1's rows from
+        // the small X buffer and leaves ffn1 in the big one, so ffn1 is neither
+        // written to DDR nor loaded back (FFN2 is its only reader).
+        static_assert(kFfn == 2048 && kWidth <= 512, "ffx buffer layout");
+        const bool ffx = npu_ffx_supported() && L.ffn_skip && L.w2b && R <= 128;
         // Residual ADD + LayerNorm 1 in one row-unit job (tables loaded above).
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
         PHASE(3);
         TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln1, L.add1, 6, nullptr, attn, L.degenerate ? 0 : kWidth, x, add1,
-                                       ln1, R, true));
+                                       ln1, R, true, ffx));
         PHASE(9);
-        // FFN. FFN1 records which of its columns are nonzero in some row; FFN2
-        // then reads only those (the others contribute (zp + offset) * w = 0).
-        if (L.ffn_skip) npu_kskip_record(true);
-        TF_LITE_ENSURE(ctx, Issue(Gemm(fc[4], ln1, kWidth, W(16), kWidth, false, B(17), ffn1, kFfn, R, kWidth, kFfn),
-                                  npu_x_resident(ln1, kWidth, kWidth, R)));
-        int kept = kFfn;
-        if (L.ffn_skip)
-        {
-            npu_kskip_off();
-            TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
-            kept = npu_kskip_count();
-        }
-        PHASE(10);
-        // FFN2 also skips, per group of 16 rows, the k where x + x_offset is
-        // zero in all 16 rows (exact for any X; its X rows come from a LOAD_X).
         const int w2s = L.f2_kmajor ? kWidth : kFfn;
         auto ffn2_gemm = [&](int K) {
             NpuGemm g = Gemm(fc[5], ffn1, kFfn, W(18), w2s, L.f2_kmajor, B(19), ffn2, kWidth, R, K, kWidth);
@@ -1552,18 +1544,45 @@ namespace
             }
             return g;
         };
-        if (kept > 0 && kept < kFfn)
+        // FFN. FFN1 records which of its columns are nonzero in some row; FFN2
+        // then reads only those (the others contribute (zp + offset) * w = 0).
+        const NpuGemm ffn1_gemm =
+            Gemm(fc[4], ln1, kWidth, W(16), kWidth, false, B(17), ffn1, kFfn, R, kWidth, kFfn);
+        // Not after the CPU redid LayerNorm 1: its rows are then only in DDR.
+        if (ffx && npu_x_resident_small(ln1, kWidth, kWidth, R))
         {
-            npu_kskip_apply(kFfn, true);
-            TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kept)));
-            npu_kskip_off();
+            npu_ffx_record();
+            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, true));
+            PHASE(10);
+            npu_ffx_apply(kFfn);
+            TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kFfn), true));
         }
         else
         {
-            npu_group_skip_on();
-            TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kFfn)));
-            npu_kskip_off();
+            if (L.ffn_skip) npu_kskip_record(true);
+            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, npu_x_resident(ln1, kWidth, kWidth, R)));
+            int kept = kFfn;
+            if (L.ffn_skip)
+            {
+                npu_kskip_off();
+                TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
+                kept = npu_kskip_count();
+            }
+            PHASE(10);
+            // FFN2 also skips, per group of 16 rows, the k where x + x_offset is
+            // zero in all 16 rows (exact for any X; its X rows come from a LOAD_X).
+            if (kept > 0 && kept < kFfn)
+            {
+                npu_kskip_apply(kFfn, true);
+                TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kept)));
+            }
+            else
+            {
+                npu_group_skip_on();
+                TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kFfn)));
+            }
         }
+        npu_kskip_off();
         // LayerNorm 2 tables, while FFN2 runs (no row job is queued).
         LoadLn(L.ln2);
         PHASE(11);

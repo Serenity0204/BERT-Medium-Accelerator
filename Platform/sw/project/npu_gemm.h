@@ -176,9 +176,11 @@ inline void ew_run_scalar_b(const int8_t* a, int8_t b, int8_t* out, int n)
 // unit, so the sum is never written to memory.
 // With fwd_x (rows <= 128), the output rows are also written into the GEMM X
 // buffer as rows of K = 4 * words: a GEMM on `out` may then skip its X load
-// (see npu_x_resident).
+// (see npu_x_resident). With x_small too, they go to the small X buffer
+// instead, which only an ffx GEMM reads (see npu_x_resident_small).
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot, bool fwd_x = false);
+                          int out_stride, int rows, int words, int slot, bool fwd_x = false,
+                          bool x_small = false);
 // Same with A rows gathered: row r of A starts at a + offset[r], the byte
 // offsets (word-aligned, < 16 MiB) written to table kRowAOffset beforehand; rows <= 128.
 bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
@@ -187,6 +189,8 @@ bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride,
 // length K) from a forwarding row job, so npu_gemm_issue(g, true) may use
 // them. Any GEMM that loads X ends it; so does npu_x_forget().
 bool npu_x_resident(const int8_t* x, int x_stride, int K, int T);
+// The same for rows a row job left in the small X buffer.
+bool npu_x_resident_small(const int8_t* x, int x_stride, int K, int T);
 void npu_x_forget();
 // Row unit (DMA in and out, EW unit as the arithmetic pipeline).
 // Tables: 0 mean thresholds, 1 variance thresholds, 2 inverse LUT (bit 8 =
@@ -204,9 +208,11 @@ inline void npu_row_table(NpuRowTable table, int index, uint32_t value)
     npu_op<0x60>(value, 0x80000000u | (static_cast<uint32_t>(table) << 16) | static_cast<uint32_t>(index));
 }
 // out[r] = slot(a[r], b[r]) over `rows` rows of `words` words. Rows must be
-// word-aligned; words <= 128, rows <= 255. Queues the job only.
+// word-aligned; words <= 128, rows <= 255. Queues the job only. fwd_x and
+// x_small forward the output rows as for npu_row_add_ln_issue.
 bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                      int out_stride, int rows, int words, int slot);
+                      int out_stride, int rows, int words, int slot, bool fwd_x = false,
+                      bool x_small = false);
 // Clean, run out[i] = slot(a[i], b[i]) over n bytes (n % 4 == 0, aligned), wait, invalidate.
 bool npu_row_ew(const int8_t* a, const int8_t* b, int8_t* out, int n, int slot);
 // LayerNorm job over `rows` rows of `words` words (EW slots 0..5, tables loaded).
@@ -231,6 +237,18 @@ void npu_kskip_apply(int kfull, bool group_skip = false);
 void npu_group_skip_on();
 void npu_kskip_off();
 int npu_kskip_count();
+// FFN pair without the DDR round trip (ffx). After npu_ffx_record(), a GEMM
+// issued with x_loaded = true takes X from the small buffer and leaves its
+// output in the NPU's X buffer and group-skip bitmap, not in memory, recording
+// the k-mask as npu_kskip_record(true) does. It needs N = 2048, T <= 128,
+// K <= 512. After npu_ffx_apply(2048), the next GEMM (x_loaded = true, K = 2048,
+// the same T) uses that output as X. W must be k-major in per-block layout
+// (w_block != 0); only its recorded rows are fetched. Exact when x + x_offset of
+// the second GEMM is x - (output zero point of the first). End with
+// npu_kskip_off(). No wait is needed in between.
+bool npu_ffx_supported();
+void npu_ffx_record();
+void npu_ffx_apply(int kfull);
 
 // NPU error flags: bit 0 read, bit 1 write, bit 2 LayerNorm hit an invalid inverse entry.
 constexpr uint32_t kNpuErrLnInverse = 4;

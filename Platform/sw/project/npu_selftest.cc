@@ -113,6 +113,75 @@ namespace
         return bad;
     }
 
+    // An FFN pair that stays on chip: a row job forwards X into the small X
+    // buffer, GEMM A (K 32, N 2048) leaves its output in the big one, GEMM B
+    // (K 2048) reads it with W rows kept at their own k.
+    int ffx_case()
+    {
+        constexpr int T = 20, K1 = 32, N1 = 2048, N2 = 16;
+        alignas(32) static int8_t in[T * K1], ones[T * K1], ln[T * K1], w1[N1 * K1], w2[N1 * N2];
+        alignas(32) static int8_t mid[T * N1], out[T * N2];
+        alignas(32) static int32_t bias[N2];
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < K1; ++k)
+            {
+                // whole columns of a group at the zero point
+                in[t * K1 + k] = (t / 16 + k) % 3 == 0 ? -128 : rnd8();
+                ones[t * K1 + k] = 1;
+            }
+        // column n of GEMM A's output is column n % K1 of X, or dead
+        memset(w1, 0, sizeof(w1));
+        for (int n = 0; n < N1; ++n)
+            if (n % 5 == 0 || n > 2040) w1[n * K1 + n % K1] = 1;
+        for (int i = 0; i < N1 * N2; ++i) w2[i] = rnd8();
+        for (int i = 0; i < N2; ++i) bias[i] = rnd(-20000, 20000);
+        if (!npu_ffx_supported()) return 0;
+        EwParams mul{};
+        mul.mode = EwMode::Mul;
+        mul.out_multiplier = 1 << 30; mul.out_shift = 1;
+        mul.act_min = -128; mul.act_max = 127;
+        ew_config(0, mul);
+        NpuGemm a{};
+        a.x = ln; a.x_stride = K1; a.w = w1; a.w_stride = K1; a.out = mid; a.out_stride = N1;
+        a.T = T; a.K = K1; a.N = N1; a.x_offset = 128; a.multiplier = 1 << 30; a.shift = 1;
+        a.out_offset = -128; a.act_min = -128; a.act_max = 127;
+        NpuGemm b{};
+        b.x = mid; b.x_stride = N1; b.w = w2; b.w_stride = 16; b.w_kmajor = true; b.w_block = N1 * 16;
+        b.bias = bias; b.out = out; b.out_stride = N2; b.T = T; b.K = N1; b.N = N2;
+        b.x_offset = 128; b.w_offset = -3; b.multiplier = 1518500250; b.shift = -11;
+        b.out_offset = 4; b.act_min = -128; b.act_max = 127;
+        npu_cache_clean();
+        bool ok = npu_row_ew_issue(in, K1, ones, K1, ln, K1, T, K1 / 4, 0, true, true);
+        npu_ffx_record();
+        npu_gemm_issue(a, true);
+        npu_ffx_apply(N1);
+        npu_gemm_issue(b, true);
+        npu_kskip_off();
+        ok = npu_wait() && ok;
+        npu_cache_invalidate(out, sizeof(out));
+        npu_x_forget();
+        int bad = 0;
+        for (int t = 0; t < T; ++t)
+            for (int n = 0; n < N2; ++n)
+            {
+                int32_t acc = bias[n];
+                for (int k = 0; k < N1; ++k)
+                {
+                    const int32_t y = k % 5 == 0 || k > 2040 ? in[t * K1 + k % K1] : -128;
+                    acc += (y + b.x_offset) * (w2[k * N2 + n] + b.w_offset);   // one block: [K][16]
+                }
+                int32_t v = mbqm(acc, b.multiplier, b.shift) + b.out_offset;
+                v = v < -128 ? -128 : v > 127 ? 127 : v;
+                if (out[t * N2 + n] != v)
+                {
+                    if (bad < 4) printf("  ffx t=%d n=%d got=%d want=%d\n", t, n, out[t * N2 + n], (int)v);
+                    ++bad;
+                }
+            }
+        printf("[%s] ffx T=%d K=%d N=%d: ok=%d mismatches=%d\n", bad || !ok ? "FAIL" : "PASS", T, K1, N1, ok, bad);
+        return bad + !ok;
+    }
+
     // W = identity, multiplier 2^30 with shift 1 gives out[t][n] = X[t][n] + x_offset.
     void probe(const char* name, int T, int K, int xs, bool line_clean, int fill)
     {
@@ -209,6 +278,7 @@ void npu_selftest()
     fails += gemm_case("kmajor", 29, 70, 44, true, false);
     fails += gemm_case("tiny", 1, 1, 1, false, true);
     fails += ew_case();
+    fails += ffx_case();
     fails += copy_case(16);
     fails += copy_case(32);
     fails += copy_case(64);

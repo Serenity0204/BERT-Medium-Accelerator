@@ -162,6 +162,15 @@ void npu_kskip_apply(int kfull, bool group_skip)
     cfg(kCfgKSkip, 4u | (group_skip ? 8u : 0u) | (static_cast<uint32_t>(kfull) << 16));
 }
 void npu_group_skip_on() { cfg(kCfgKSkip, 8u); }
+bool npu_ffx_supported()
+{
+#ifdef NPU_HOST_EMU
+    if (getenv("NPU_EMU_NO_FFX")) return false;
+#endif
+    return npu_gemm_enabled();
+}
+void npu_ffx_record() { cfg(kCfgKSkip, 1u | 2u | 16u); }
+void npu_ffx_apply(int kfull) { cfg(kCfgKSkip, 4u | 8u | 32u | (static_cast<uint32_t>(kfull) << 16)); }
 void npu_kskip_off() { cfg(kCfgKSkip, 0u); }
 int npu_kskip_count() { return static_cast<int>(npu_op<0x58>(0, 0) & 0xFFF); }
 
@@ -238,12 +247,12 @@ namespace
     constexpr uint32_t kCfgRowOut = 11, kCfgRowStrides = 12, kCfgRowOutStride = 13, kCfgRowShape = 14;
     bool row_ok(const void* p, int stride) { return ((addr(p) | static_cast<uint32_t>(stride)) & 3) == 0 && stride <= 0xFFFF; }
     void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words, int slot,
-                 bool fwd_x = false)
+                 bool fwd_x = false, bool x_small = false)
     {
         cfg(kCfgRowOut, addr(out));
         cfg(kCfgRowStrides, (static_cast<uint32_t>(b_stride) << 16) | static_cast<uint32_t>(a_stride));
         cfg(kCfgRowOutStride, static_cast<uint32_t>(out_stride));
-        cfg(kCfgRowShape, (fwd_x ? 1u << 19 : 0u) | (static_cast<uint32_t>(slot) << 16) |
+        cfg(kCfgRowShape, (fwd_x && x_small ? 1u << 20 : 0u) | (fwd_x ? 1u << 19 : 0u) | (static_cast<uint32_t>(slot) << 16) |
                               (static_cast<uint32_t>(words) << 8) | static_cast<uint32_t>(rows));
     }
 
@@ -252,19 +261,22 @@ namespace
     {
         const int8_t* x;
         int stride, K, T;
-    } g_x_resident = {nullptr, 0, 0, 0};
+        bool small;   // in the small X buffer
+    } g_x_resident = {nullptr, 0, 0, 0, false};
 
     // Forwarding needs the rows to fit one X load (16-token groups of K / 4 words).
     bool forward_ok(int rows, int words) { return rows <= kMaxChunk && (rows + 15) / 16 * words <= kXWordsPerBank; }
 }
 
 bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                      int out_stride, int rows, int words, int slot)
+                      int out_stride, int rows, int words, int slot, bool fwd_x, bool x_small)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
-    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot);
+    fwd_x = fwd_x && forward_ok(rows, words);
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x, x_small);
     npu_op<0x18>(addr(a), addr(b));
+    if (fwd_x) g_x_resident = XResident{out, out_stride, 4 * words, rows, x_small};
     return true;
 }
 
@@ -295,14 +307,14 @@ bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride
 }
 
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot, bool fwd_x)
+                          int out_stride, int rows, int words, int slot, bool fwd_x, bool x_small)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
     fwd_x = fwd_x && forward_ok(rows, words);
-    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x);
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x, x_small);
     npu_op<0x1B>(addr(a), addr(b));
-    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows} : XResident{nullptr, 0, 0, 0};
+    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows, x_small} : XResident{};
     return true;
 }
 
@@ -314,17 +326,23 @@ bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride,
     fwd_x = fwd_x && forward_ok(rows, words);
     row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, slot, fwd_x);
     npu_op<0x1B>(addr(a), addr(b));
-    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows} : XResident{nullptr, 0, 0, 0};
+    g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows, false} : XResident{};
     return true;
 }
 
-bool npu_x_resident(const int8_t* x, int x_stride, int K, int T)
+namespace
 {
-    return x && x == g_x_resident.x && x_stride == g_x_resident.stride && K == g_x_resident.K &&
-           T >= 1 && T <= g_x_resident.T;
+    bool resident(const int8_t* x, int x_stride, int K, int T, bool small)
+    {
+        return x && x == g_x_resident.x && x_stride == g_x_resident.stride && K == g_x_resident.K &&
+               T >= 1 && T <= g_x_resident.T && small == g_x_resident.small;
+    }
 }
 
-void npu_x_forget() { g_x_resident = {nullptr, 0, 0, 0}; }
+bool npu_x_resident(const int8_t* x, int x_stride, int K, int T) { return resident(x, x_stride, K, T, false); }
+bool npu_x_resident_small(const int8_t* x, int x_stride, int K, int T) { return resident(x, x_stride, K, T, true); }
+
+void npu_x_forget() { g_x_resident = {}; }
 
 bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_stride, int rows, int len,
                        bool monotone)

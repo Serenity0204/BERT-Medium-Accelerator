@@ -55,7 +55,7 @@ def quantize_multiplier(real):
 def cmd(f7, a, b):
     cmds.append((f7, a & 0xFFFFFFFF, b & 0xFFFFFFFF))
 
-def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0, oblk=0):
+def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0, oblk=0, wait=True):
     # blk: k-major W stored per 16-column block, block j at wa + j * blk (rows of 16 bytes, ws = 16)
     # oblk: output stored per 16-column block too, block j at oa + j * oblk (rows os_ bytes apart)
     k4 = (K + 3) // 4
@@ -77,7 +77,8 @@ def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, 
             cmd(0x30 | (j & 1), BASE + oa + t0 * os_ + j * (oblk or 16), min(16, N - 16 * j))
             if j + 2 < nb:
                 lw(j + 2)
-    cmd(0x40, 0, 0)
+    if wait:
+        cmd(0x40, 0, 0)
 
 def test(name, T, K, N, xs=None, ws=None, km=False, os_=None, xoff=0, woff=0, bias=True,
          real=0.0013, zp=-3, relu=False, xskew=0, oskew=0, extreme=False):
@@ -512,11 +513,11 @@ def ew_ref(p, a, b):
     o = mbqm(wrap32(raw << p["lo"]), p["mo"], -p["ro"]) + p["zo"]
     return min(max(o, p["mn"]), p["mx"])
 
-def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, slot, fwd=False):
+def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, slot, fwd=False, small=False):
     cmd(0x00, BASE + o_base, 11)
     cmd(0x00, (b_stride << 16) | a_stride, 12)
     cmd(0x00, o_stride, 13)
-    cmd(0x00, (int(fwd) << 19) | (slot << 16) | (words << 8) | rows, 14)
+    cmd(0x00, (int(small) << 20) | (int(fwd) << 19) | (slot << 16) | (words << 8) | rows, 14)
 
 def fwd_gemm(name, X, N):
     """GEMM on X rows the previous row job forwarded into the X buffer (no LOAD_X)."""
@@ -759,6 +760,225 @@ if which in ("all", "row", "lncache", "netlist"):
     ln_test("ln_cache", len(CACHE_REPS), reps=CACHE_REPS)
     ln_test("addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24)
 
+def requant(acc, mult, shift, zp, amin=-128, amax=127):
+    # mbqm over an int64 array (acc fits in int32)
+    ab = (acc.astype(np.int64) << max(shift, 0)) * mult
+    x = ab + np.where(ab >= 0, 1 << 30, 1 - (1 << 30))
+    q = np.where(x >= 0, x >> 31, -((-x) >> 31))
+    rs = max(-shift, 0)
+    mask = (1 << rs) - 1
+    q = (q >> rs) + ((q & mask) > ((mask >> 1) + (q < 0)))
+    return np.clip(q + zp, amin, amax)
+
+def put(a, **kw):
+    b = np.ascontiguousarray(a).astype(np.int8).view(np.uint8).ravel()
+    at = alloc(b.size, **kw)
+    mem[at:at + b.size] = b
+    return at
+
+def put32(a):
+    at = alloc(4 * a.size)
+    mem[at:at + 4 * a.size] = a.astype(np.int32).view(np.uint8)
+    return at
+
+def ffx_x1(T, K1, zp, p_dead, last_only):
+    # FFN1 input: per group of 16 rows each column is all zp (probability
+    # p_dead) or mostly random. With more than one group, group 1 is all zp;
+    # with last_only, group 1 is nonzero in column K1 - 1 only, group 2 in
+    # column 0 only, and group 3 is all zp.
+    X = rng.integers(-128, 128, size=(T, K1), dtype=np.int64)
+    for g0 in range(0, T, 16):
+        rows = X[g0:g0 + 16]
+        rows[:, rng.random(K1) < p_dead] = zp
+        if p_dead:
+            # whole columns of the group at byte 0: nonzero unless zp is 0
+            rows[:, rng.random(K1) < 0.15] = 0
+            rows[rng.random(rows.shape) < 0.2] = zp
+    if last_only:
+        if T > 16:
+            X[16:32] = zp
+            X[16:32, K1 - 1] = 1 if zp != 1 else 2
+        if T > 32:
+            X[32:48] = zp
+            X[32 + rng.integers(min(16, T - 32)), 0] = 1 if zp != 1 else 2
+        if T > 48:
+            X[48:64] = zp
+    elif T > 16 and p_dead:
+        X[16:32] = zp
+    return X
+
+def ffx_ffn1(T, K1, zp, alive, p_dead, sat=False, last_only=False, one_src=False):
+    """Row job forwarding ln1 into the small buffer, then FFN1 as ffx RUNs.
+    Column n of FFN1's output Y copies a column of ln1 (saturating for some n
+    with sat), or is zp everywhere unless alive[n]. Returns Y (not in DDR)."""
+    N1 = 2048
+    X1 = ffx_x1(T, K1, zp, p_dead, last_only)
+    if one_src:
+        X1[:, 0] = rng.integers(-128, 128, size=T)
+    src = rng.integers(0, K1 - 1, size=N1)     # K1 - 1 only feeds columns 2044..2047
+    if last_only:
+        src[src == 0] = 1
+        src[2044:] = K1 - 1
+        src[:4] = 0
+    if one_src:
+        src[:] = 0
+    gain = np.ones(N1, dtype=np.int64)
+    B1 = np.zeros(N1, dtype=np.int64)
+    if sat:
+        gain[rng.random(N1) < 0.15] = 3
+        B1[rng.random(N1) < 0.03] = 1_000_000      # constant 127
+        B1[rng.random(N1) < 0.03] = -1_000_000     # constant -128
+    gain[~alive] = 0
+    B1[~alive] = 0
+    W1 = np.zeros((N1, K1), dtype=np.int64)
+    W1[np.arange(N1), src] = gain
+    Y = np.clip((X1[:, src] + (-zp)) * gain + B1 + zp, -128, 127)
+    ident = [0, 0, 0, 0, 0, 0, 0, 1, 1 << 30, 0, 0, -128, 127, 0]   # MUL slot: a * 1
+    for f, v in enumerate(ident):
+        cmd(0x60, v, f)
+    aa = put(X1)
+    one = put(np.ones((T, K1), dtype=np.int64))
+    la = alloc(T * K1)
+    row_cfg(la, K1, K1, K1, T, K1 // 4, 0, fwd=True, small=True)
+    cmd(0x18, BASE + aa, BASE + one)
+    w1 = put(W1)
+    cmd(0x00, 0x13, 15)                      # record, clear, ffx
+    gemm(T, K1, N1, 0, K1, w1, K1, False, put32(B1), ffn1_at, N1, -zp, 0, 1 << 30, 1, zp, -128, 127, xload=False, wait=False)
+    checks.append((la, X1, K1, f"ffx_ln1_{len(checks)}"))
+    return Y
+
+def ffx_ffn2(name, Y, zp, W2, B2, woff, mult, shift, zp2):
+    """FFN2 over the ffx result: K = 2048, rows of W kept at their own k."""
+    T, N2 = Y.shape[0], W2.shape[1]
+    wb = put(blocked(W2), align=16)
+    pad = np.zeros((N2 + 15) // 16 * 16, dtype=np.int64)
+    pad[:N2] = B2
+    oa = alloc(T * N2 + 8)
+    Z = requant((Y - zp) @ (W2 + woff) + B2, mult, shift, zp2)
+    cmd(0x00, 0x2C | (2048 << 16), 15)       # apply, group skip, full
+    gemm(T, 2048, N2, 0, 2048, wb, 16, True, put32(pad), oa, N2, -zp, woff, mult, shift, zp2, -128, 127,
+         xload=False, blk=2048 * 16)
+    cmd(0x00, 0, 15)
+    cmd(0x40, 0, 0)
+    checks.append((oa, Z, N2, f"{name}(kept={int((Y != zp).any(axis=0).sum())})"))
+
+def ffx_chain(name, T, K1=32, zp=-128, kept=0.3, p_dead=0.5, N2=32, sat=False, last_only=False, xray=False):
+    alive = rng.random(2048) < kept
+    one_src = False
+    if isinstance(kept, (list, tuple)):      # exactly these columns
+        alive = np.zeros(2048, dtype=bool)
+        alive[list(kept)] = True
+        one_src = True
+    if last_only:
+        alive[2044:] = [True, False, True, True]
+        alive[:4] = [False, True, False, False]
+    Y = ffx_ffn1(T, K1, zp, alive, p_dead, sat=sat, last_only=last_only, one_src=one_src)
+    if xray:
+        # each output column reads one column of Y back unchanged
+        pick = rng.choice(2048, size=N2, replace=False)
+        pick[:12] = [0, 1, 2, 3, 4, 7, 8, 2040, 2044, 2045, 2046, 2047]
+        pick = np.array(pick)
+        W2 = np.zeros((2048, N2), dtype=np.int64)
+        W2[pick, np.arange(N2)] = 1
+        ffx_ffn2(name, Y, zp, W2, np.zeros(N2, dtype=np.int64), 0, 1 << 30, 1, zp)
+    else:
+        n = max(1, int((Y != zp).any(axis=0).sum()))
+        ffx_ffn2(name, Y, zp, rng.integers(-128, 128, size=(2048, N2)), rng.integers(-20000, 20000, size=N2),
+                 -3, *quantize_multiplier(0.004 / math.sqrt(n)), -5)
+
+def ffx_then_load(T):
+    # a LOAD_X right behind ffx RUNs (no CFG write between) waits for their drain
+    ffx_ffn1(T, 32, -128, rng.random(2048) < 0.3, 0.5)
+    D = rng.integers(-128, 128, size=(T, 32), dtype=np.int64)
+    cmd(0x10, BASE + put(D), (T << 16) | 32)
+    cmd(0x00, 0, 15)
+    W = rng.integers(-128, 128, size=(32, 32), dtype=np.int64)
+    wa = put(W)
+    oa = alloc(T * 16 + 8)
+    mult, shift = quantize_multiplier(0.001)
+    gemm(T, 32, 16, 0, 32, wa, 32, False, None, oa, 16, 2, 1, mult, shift, 0, -128, 127, xload=False)
+    checks.append((oa, requant((D + 2) @ (W[:16] + 1).T, mult, shift, 0), 16, "ffx_then_load"))
+
+if which.startswith("ffx") or which == "netlist":
+    ffn1_at = alloc(128 * 2048)              # FFN1's output address: never written
+if which == "ffx":
+    ffx_chain("ffx_k512", 125, K1=512, kept=0.3, sat=True)
+    ffx_chain("ffx_all", 125, zp=7, kept=1.0, p_dead=0.0, sat=True, N2=16)
+    ffx_chain("ffx_sparse", 125, kept=0.03, p_dead=0.7)
+    ffx_chain("ffx_none", 125, kept=0.0)
+    ffx_chain("ffx_one_first", 125, kept=[0], N2=16)
+    ffx_chain("ffx_one_last", 37, zp=-1, kept=[2047], N2=16)
+    ffx_chain("ffx_one_mid", 16, kept=[1234], N2=16)
+    ffx_chain("ffx_37", 37, zp=-20, kept=0.5, sat=True)
+    ffx_chain("ffx_16", 16, kept=0.15)
+    ffx_chain("ffx_1", 1, zp=3, kept=0.6)
+if which == "ffx2":
+    ffx_chain("ffx_xray", 125, zp=7, kept=0.4, N2=128, sat=True, xray=True)
+    ffx_chain("ffx_lastword", 125, kept=0.05, p_dead=0.3, last_only=True, N2=64, xray=True)
+    ffx_chain("ffx_lastword_w", 125, zp=5, kept=0.02, p_dead=0.3, last_only=True)
+    ffx_chain("ffx_1_xray", 1, kept=0.2, N2=64, xray=True)
+    ffx_then_load(37)
+    # the old modes right after: LOAD_X with its own bitmap, k-mask gather, forwarding
+    gs_test("after_gs", 125, 301, 40, 7)
+    gs_skip_test("after_gs_skip", 37, 128, 32)
+    test("after_fc", 125, 128, 32, xoff=56)
+    ln_test("after_fwd", 5, fwd_n=16)
+if which in ("ffx_net", "netlist"):
+    ffx_chain("ffx_37", 37, zp=-20, kept=0.5, sat=True)
+    ffx_chain("ffx_xray", 16, zp=7, kept=0.4, N2=48, xray=True)
+    ffx_chain("ffx_1", 1, zp=3, kept=0.05)
+    gs_test("after_gs", 20, 61, 16, 7)
+
+# cycle comparison of one FFN1 + FFN2 pair (T 125, K 512, N 2048 and 512):
+# "ffn_base" is the row job alone, "ffn_old" the path through DDR, "ffn_new"
+# the ffx path. FFN_KEPT sets the fraction of FFN1 columns that are not dead.
+if which in ("ffn_base", "ffn_old", "ffn_new"):
+    T, K1, N1, N2, zp = 125, 512, 2048, 512, -128
+    kept = float(os.environ.get("FFN_KEPT", "0.3"))
+    alive = rng.random(N1) < kept
+    X1 = ffx_x1(T, K1, zp, 0.55, False)
+    X1[16:32] = ffx_x1(16, K1, zp, 0.55, False)
+    src = rng.integers(0, K1, size=N1)
+    W1 = np.zeros((N1, K1), dtype=np.int64)
+    W1[np.arange(N1), src] = alive
+    Y = np.where(alive[None, :], X1[:, src], zp)
+    W2 = rng.integers(-128, 128, size=(N1, N2))
+    B2 = rng.integers(-20000, 20000, size=N2)
+    for f, v in enumerate([0, 0, 0, 0, 0, 0, 0, 1, 1 << 30, 0, 0, -128, 127, 0]):
+        cmd(0x60, v, f)
+    aa = put(X1)
+    one = put(np.ones((T, K1), dtype=np.int64))
+    la = alloc(T * K1)
+    w1 = put(W1)
+    wb = put(blocked(W2), align=16)
+    b2 = put32(B2)
+    ya = alloc(T * N1, align=32)
+    oa = alloc(T * N2 + 8)
+    mult, shift = quantize_multiplier(0.004 / math.sqrt(max(1, alive.sum())))
+    row_cfg(la, K1, K1, K1, T, K1 // 4, 0, fwd=True, small=which == "ffn_new")
+    cmd(0x18, BASE + aa, BASE + one)
+    cmd(0x40, 0, 0)
+    checks.append((la, X1, K1, "ffn_ln1"))
+    if which != "ffn_base":
+        new = which == "ffn_new"
+        cmd(0x00, 0x13 if new else 0x3, 15)
+        gemm(T, K1, N1, 0, K1, w1, K1, False, None, ya, N1, 128, 0, 1 << 30, 1, zp, -128, 127, xload=False, wait=not new)
+        kp = int((Y != zp).any(axis=0).sum())
+        Z = requant((Y - zp) @ (W2 - 3) + B2, mult, shift, -5)
+        if new:
+            cmd(0x00, 0x2C | (N1 << 16), 15)
+            gemm(T, N1, N2, 0, N1, wb, 16, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, xload=False, blk=N1 * 16)
+        else:
+            cmd(0x00, 0, 15)
+            cmd(0x40, 0, 0)
+            cmd(0x58, 0, 0)
+            cmd(0x00, 0xC | (N1 << 16), 15)
+            gemm(T, kp, N2, ya, N1, wb, 16, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, blk=N1 * 16)
+            checks.append((ya, Y, N1, "ffn1"))
+        cmd(0x00, 0, 15)
+        cmd(0x40, 0, 0)
+        checks.append((oa, Z, N2, f"ffn2(kept={kp})"))
+
 if which in ("all", "ew"):
     ew_test(2000)
 if which == "netlist":
@@ -773,4 +993,4 @@ with open("cmds.hex", "w") as f:
         f.write(f"{c[0]:08x}\n{c[1]:08x}\n{c[2]:08x}\n")
     f.write("ffffffff\n")
 np.save("checks.npy", np.array(checks, dtype=object), allow_pickle=True)
-print(f"{len(cmds)} commands, tests: {[c[3] for c in checks]}")
+print(f"mem {top} bytes, {len(cmds)} commands, tests: {[c[3] for c in checks]}")

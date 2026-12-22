@@ -18,7 +18,25 @@
 // all zero. The tile then holds sums over that set S of k, and the offset terms
 // use those sums and |S| in place of K. A group with no set bit, or whose last
 // k/4 word has none, also runs k = 4 * (k4 - 1), which adds zero. A cycle
-// takes up to two set bits of one word.
+// takes up to two set bits of one word. The scan reads two words (8 k) of the
+// bitmap per cycle and queues only the nonempty pairs.
+// Since sum x w + xo sum w + wo sum x + n xo wo = sum (x + xo)(w + wo) holds
+// term by term, a k run with x + xo = 0 in every row adds zero whatever bytes
+// the W buffer holds there. W rows that a "full" LOAD_W (npu_loader) did not
+// fetch are stale, and are only ever run like this (rows >= T of the last group
+// may hold anything, but their outputs are never drained).
+//
+// With ffx (CFG 15 bit 4), a RUN reads X from the small buffer (64 KB, rows a
+// row job forwarded there, CFG 14 bits 19 and 20) and its result goes to the big X buffer and the
+// group-skip bitmap instead of the row FIFO, as the X operand of a later RUN
+// with K = 2048: column c of RUN i (since the CFG 15 write) of row r is byte
+// 16i + c of row r, so group g = r / 16 starts at word 512 g. All 16 columns of
+// a RUN are written. The bitmap bit of (g, k) is written by row 0 of the group
+// and only set by the others, as a LOAD_X does; a byte is nonzero when it
+// differs from the output zero point, so the reading RUN must have x_off =
+// -zp. Group skip is ignored for an ffx RUN itself. The drain writes are the
+// only writes to the big buffer and bitmap while an ffx RUN is in flight (the
+// dispatcher holds X loads until the core is idle).
 // Each finished tile is copied into a shadow bank, so the array starts the next
 // tile while the previous one drains through the requantizer, two values (two
 // adjacent columns of one row) per cycle.
@@ -52,6 +70,10 @@ module npu_core (
     input [63:0] x_we,
     input [47:0] x_waddr,
     input [31:0] x_wdata,       // byte b goes to sub-bank b, in the lanes x_we selects
+    input ffx,                  // RUNs read the small buffer and write the big one
+    input [15:0] xs_we,         // small X buffer: lanes, same word in all sub-banks
+    input [9:0] xs_waddr,
+    input [31:0] xs_wdata,
     input w_sel,
     input [63:0] w_we,
     input [35:0] w_waddr,
@@ -86,14 +108,33 @@ module npu_core (
     reg [11:0] xr_addr;
     reg [8:0] wr_addr;
     wire [127:0] x_rd [0:3];
+    wire [127:0] xb_rd [0:3];   // big buffer
+    wire [127:0] xs_rd [0:3];   // small buffer: 8 groups x 128 words
+    // Writes of the ffx drain (registered, see the drain below)
+    reg dx_v;
+    reg [2:0] dx_grp;
+    reg [3:0] dx_row;
+    reg [15:0] dx_byte;         // columns 2 p and 2 p + 1 of the RUN, p = rec_pair
+    reg [1:0] dx_nz;
+    wire [11:0] dx_word = {dx_grp, rec_blk, rec_pair[2:1]};     // 512 g + (16 i + c) / 4
+    wire [31:0] bx_wdata = dx_v ? {dx_byte, dx_byte} : x_wdata;
+    wire [15:0] dx_lane = 16'd1 << dx_row;
     wire [127:0] w_rd [0:7];   // index = buf*4 + bank
     genvar gb, gw;
     generate
         for (gb = 0; gb < 4; gb = gb + 1) begin : xbank
+            // the drain's two columns are sub-banks {p[0], 0} and {p[0], 1}
+            wire dx_sel = gb / 2 == rec_pair[0];
             npu_ram #(.NB(16), .DEPTH(4096), .AW(12)) ram (
-                .clk(clk), .we(x_we[16*gb +: 16]), .waddr(x_waddr[12*gb +: 12]),
-                .wdata({16{x_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr), .rdata(x_rd[gb])
+                .clk(clk), .we(dx_v ? (dx_sel ? dx_lane : 16'd0) : x_we[16*gb +: 16]),
+                .waddr(dx_v ? dx_word : x_waddr[12*gb +: 12]),
+                .wdata({16{bx_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr), .rdata(xb_rd[gb])
             );
+            npu_ram #(.NB(16), .DEPTH(1024), .AW(10)) small_ram (
+                .clk(clk), .we(xs_we), .waddr(xs_waddr),
+                .wdata({16{xs_wdata[8*gb +: 8]}}), .re(1'b1), .raddr(xr_addr[9:0]), .rdata(xs_rd[gb])
+            );
+            assign x_rd[gb] = ffx ? xs_rd[gb] : xb_rd[gb];
         end
         for (gw = 0; gw < 8; gw = gw + 1) begin : wbank
             npu_ram #(.NB(16), .DEPTH(512), .AW(9)) ram (
@@ -104,17 +145,32 @@ module npu_core (
         end
     endgenerate
 
-    // Group-skip bitmap: bank b holds k % 4 == b, address {group, k / 4}.
-    reg [11:0] bm_raddr;
-    reg [3:0] bm_q;
+    // Group-skip bitmap: bank b holds k % 4 == b, written one k/4 word at a
+    // time (loader, or the ffx drain), address {group, k / 4}, and read two
+    // words at once, address {group, k / 8}: bits [3:0] of bm_q are word
+    // 2 (k / 8), bits [7:4] the next. A wider read port, so the four banks stay
+    // one RAMB18 each.
+    reg [10:0] bm_raddr;
+    wire [7:0] bm_q;
     genvar gm;
     generate
         for (gm = 0; gm < 4; gm = gm + 1) begin : bmbank
+            wire dsel = gm / 2 == rec_pair[0] && (dx_row == 4'd0 || dx_nz[gm % 2]);
+            wire we = dx_v ? dsel : gs_we[gm];
+            wire [11:0] wa = dx_v ? dx_word : gs_waddr[12*gm +: 12];
+            wire wd = dx_v ? dx_nz[gm % 2] : gs_wdata[gm];
             reg bm [0:4095];
-            always @(posedge clk) begin
-                if (gs_we[gm]) bm[gs_waddr[12*gm +: 12]] <= gs_wdata[gm];
-                bm_q[gm] <= bm[bm_raddr];
-            end
+            reg [1:0] q;
+            integer h;
+            reg lsb;
+            always @(posedge clk) if (we) bm[wa] <= wd;
+            always @(posedge clk)
+                for (h = 0; h < 2; h = h + 1) begin
+                    lsb = h;
+                    q[h] <= bm[{bm_raddr, lsb}];
+                end
+            assign bm_q[gm] = q[0];
+            assign bm_q[4 + gm] = q[1];
         end
     endgenerate
 
@@ -164,39 +220,48 @@ module npu_core (
     reg pend_buf;
     reg pend_last;
     reg [6:0] blk_ctr, run_blk, pend_blk;
+    reg [2:0] pend_grp;
     reg r_gs;
     reg [11:0] tcnt, pend_cnt;     // k issued in the current tile; |S| of the pending tile
 
-    // Group-skip scan. The prefetcher reads one bitmap word (four k) per
-    // cycle for group g_idx and queues the nonempty ones; the issue side takes
-    // up to two set bits per cycle from cur_nib (lane 0 the lowest, lane 1 the
-    // next).
+    // Group-skip scan. The prefetcher reads two bitmap words (eight k) per
+    // cycle for group g_idx and queues the nonempty pairs; the issue side takes
+    // up to two set bits of one word per cycle from cur_nib (lane 0 the lowest,
+    // lane 1 the next), then turns to the pair's upper word (cur_hnib).
     reg [2:0] g_idx;
     reg pf_on;
-    reg [8:0] pf_w;
+    reg [7:0] pf_w;                // pair of words: k / 8
     reg bm_v1, bm_v2, bm_l1, bm_l2;
-    reg [8:0] bm_w1, bm_w2;
-    reg [13:0] gsq [0:3];           // {last word, word[8:0], bits[3:0]}
+    reg [7:0] bm_w1, bm_w2;
+    reg [16:0] gsq [0:3];           // {last pair, pair[7:0], bits[7:0]}
     reg [1:0] gsq_rd, gsq_wr;
     reg [2:0] gsq_cnt;
-    reg [3:0] cur_nib;
+    reg [3:0] cur_nib, cur_hnib;
     reg [8:0] cur_w;
     reg cur_last;
     reg gfirst;
     reg [3:0] lmask;               // valid bits of the last word
     wire [8:0] k4m1 = k4[8:0] - 9'd1;
-    wire [3:0] bm_nib0 = bm_l2 ? (bm_q & lmask) : bm_q;
-    wire [3:0] bm_nib = (bm_l2 && bm_nib0 == 4'd0) ? 4'd1 : bm_nib0;
-    wire gsq_push = bm_v2 && bm_nib != 4'd0;
+    // In the last pair the last word is the upper one when k4 is even;
+    // otherwise the upper word lies past K.
+    wire bm_lo_last = bm_l2 && !k4m1[0];
+    wire bm_hi_last = bm_l2 && k4m1[0];
+    wire [3:0] bm_lo0 = bm_lo_last ? (bm_q[3:0] & lmask) : bm_q[3:0];
+    wire [3:0] bm_hi0 = bm_hi_last ? (bm_q[7:4] & lmask) : bm_lo_last ? 4'd0 : bm_q[7:4];
+    wire [3:0] bm_lo = (bm_lo_last && bm_lo0 == 4'd0) ? 4'd1 : bm_lo0;
+    wire [3:0] bm_hi = (bm_hi_last && bm_hi0 == 4'd0) ? 4'd1 : bm_hi0;
+    wire gsq_push = bm_v2 && {bm_hi, bm_lo} != 8'd0;
     wire [1:0] cur_lsb = cur_nib[0] ? 2'd0 : cur_nib[1] ? 2'd1 : cur_nib[2] ? 2'd2 : 2'd3;
     wire [3:0] cur_rest1 = cur_nib & (cur_nib - 4'd1);       // after lane 0
     wire [1:0] cur_lsb1 = cur_rest1[1] ? 2'd1 : cur_rest1[2] ? 2'd2 : 2'd3;
     wire [3:0] cur_rest = cur_rest1 & (cur_rest1 - 4'd1);    // after both lanes
     wire issue_gs = run && r_gs && cur_nib != 4'd0 && !(gfirst && cap_pending);
-    wire gs_last = cur_last && cur_rest == 4'd0;
-    wire cur_take = (issue_gs && cur_rest == 4'd0) || cur_nib == 4'd0;
+    wire gs_last = cur_last && cur_rest == 4'd0 && cur_hnib == 4'd0;
+    wire nib_done = (issue_gs && cur_rest == 4'd0) || cur_nib == 4'd0;
+    wire cur_take = nib_done && cur_hnib == 4'd0;
     wire gsq_pop = cur_take && gsq_cnt != 3'd0;
-    wire [13:0] gsq_head = gsq[gsq_rd];
+    wire [16:0] gsq_head = gsq[gsq_rd];
+    wire head_lo = gsq_head[3:0] != 4'd0;
 
     wire issue_n = run && !r_gs && !(k == 12'd0 && cap_pending);
     wire issue = issue_n || issue_gs;
@@ -249,9 +314,9 @@ module npu_core (
             if (rec_reset) blk_ctr <= 0;
             if (start && !run) begin
                 run <= 1;
-                r_gs <= gs_en;
+                r_gs <= gs_en && !ffx;
                 g_idx <= 0;
-                pf_on <= gs_en;
+                pf_on <= gs_en && !ffx;
                 pf_w <= 0;
                 gfirst <= 1;
                 lmask <= K[1:0] == 2'd1 ? 4'b0001 : K[1:0] == 2'd2 ? 4'b0011 : K[1:0] == 2'd3 ? 4'b0111 : 4'b1111;
@@ -266,8 +331,8 @@ module npu_core (
                 rvc <= vcols;
             end
             if (pf_rd) begin
-                if (pf_w == k4m1) pf_on <= 0;
-                else pf_w <= pf_w + 9'd1;
+                if (pf_w == k4m1[8:1]) pf_on <= 0;
+                else pf_w <= pf_w + 8'd1;
             end
             c1v <= issue;
             c1v1 <= issue && lane1;
@@ -297,6 +362,7 @@ module npu_core (
                     pend_vc <= rvc;
                     pend_buf <= rbuf;
                     pend_blk <= run_blk;
+                    pend_grp <= g_idx;
                     pend_last <= rem_t <= 8'd16;
                     if (rem_t <= 8'd16) run <= 0;
                 end else begin
@@ -330,30 +396,36 @@ module npu_core (
             gsq_wr <= 0;
             gsq_cnt <= 0;
             cur_nib <= 0;
+            cur_hnib <= 0;
         end else begin
             bm_v1 <= 0;
             if (pf_rd) begin
                 bm_v1 <= 1;
                 bm_raddr <= {g_idx, pf_w};
                 bm_w1 <= pf_w;
-                bm_l1 <= pf_w == k4m1;
+                bm_l1 <= pf_w == k4m1[8:1];
             end
             bm_v2 <= bm_v1;
             bm_w2 <= bm_w1;
             bm_l2 <= bm_l1;
             if (gsq_push) begin
-                gsq[gsq_wr] <= {bm_l2, bm_w2, bm_nib};
+                gsq[gsq_wr] <= {bm_l2, bm_w2, bm_hi, bm_lo};
                 gsq_wr <= gsq_wr + 2'd1;
             end
             if (gsq_pop) gsq_rd <= gsq_rd + 2'd1;
             gsq_cnt <= gsq_cnt + {2'd0, gsq_push} - {2'd0, gsq_pop};
             if (issue_gs && cur_rest != 4'd0) begin
                 cur_nib <= cur_rest;
+            end else if (nib_done && cur_hnib != 4'd0) begin
+                cur_nib <= cur_hnib;
+                cur_hnib <= 0;
+                cur_w[0] <= 1'b1;
             end else if (cur_take) begin
                 if (gsq_cnt != 3'd0) begin
-                    cur_nib <= gsq_head[3:0];
-                    cur_w <= gsq_head[12:4];
-                    cur_last <= gsq_head[13];
+                    cur_nib <= head_lo ? gsq_head[3:0] : gsq_head[7:4];
+                    cur_hnib <= head_lo ? gsq_head[7:4] : 4'd0;
+                    cur_w <= {gsq_head[15:8], !head_lo};
+                    cur_last <= gsq_head[16];
                 end else begin
                     cur_nib <= 0;
                 end
@@ -425,15 +497,18 @@ module npu_core (
 
     wire signed [32:0] p_dsp [0:127];
     wire signed [26:0] p_out [0:255];   // index = row*16 + column
-    wire signed [24:0] mac_a [0:7];
-    wire signed [7:0] mac_b [0:15];
+    // The lane mux ends in its own registers, shared by a row's or a column's
+    // DSPs: ph -> mux -> DSP input was the critical path of the clk2x half
+    // cycle. keep stops synthesis from moving them into the DSPs.
+    (* keep = "true" *) reg signed [24:0] mac_a [0:7];
+    (* keep = "true" *) reg signed [7:0] mac_b [0:15];
     genvar r, c;
     generate
         for (r = 0; r < 8; r = r + 1) begin : amux
-            assign mac_a[r] = ph ? xa1[r] : xa0[r];
+            always @(posedge clk2x) mac_a[r] <= ph ? xa1[r] : xa0[r];
         end
         for (c = 0; c < 16; c = c + 1) begin : bmux
-            assign mac_b[c] = ph ? wb1[c] : wb0[c];
+            always @(posedge clk2x) mac_b[c] <= ph ? wb1[c] : wb0[c];
         end
         for (r = 0; r < 8; r = r + 1) begin : row
             for (c = 0; c < 16; c = c + 1) begin : col
@@ -455,6 +530,7 @@ module npu_core (
     reg [31:0] d_addr;
     reg [4:0] d_vc;
     reg [6:0] d_blk;
+    reg [2:0] d_grp;
     integer hi;
     always @(posedge clk) begin
         if (capture) begin
@@ -484,18 +560,23 @@ module npu_core (
     wire row_start_ok = {1'b0, f_count} + {2'd0, inflight} < FD;
     wire d_step = drain_busy && (dp != 3'd0 || row_start_ok);
     wire row_push;
+    wire row_done;             // a drained row leaves the pipeline (pushed unless ffx)
 
     // drain pipeline: stage 1 reads the tile, stage 2 adds the bias, stages
     // 3-4 add the offset terms, stages 5-9 requantize (q2..q6 of the reference
-    // sequence), stage 10 holds the clamped byte. Lane l of a step handles column 2 dp + l. All reads of the
-    // captured tile happen in the d_step cycle, as before.
-    localparam NS = 10;
+    // sequence), stage 10 adds the zero point, stage 11 holds the clamped byte
+    // (add and clamp in one cycle missed timing). Lane l of a step handles
+    // column 2 dp + l. All reads of the captured tile happen in the d_step
+    // cycle.
+    localparam NS = 11;
     reg qv [1:NS];
     reg [2:0] qp [1:NS];
     reg qe [1:NS];
     reg [31:0] qa [1:NS];
     reg [4:0] qn [1:NS];
     reg [6:0] qb [1:NS];
+    reg [3:0] qr [1:NS];       // row of the tile, group of the tile (ffx writes)
+    reg [2:0] qg [1:NS];
     reg signed [26:0] s0 [0:1];
     reg signed [31:0] b0 [0:1];
     reg signed [19:0] cw0 [0:1];
@@ -509,6 +590,7 @@ module npu_core (
     reg signed [31:0] q2x [0:1];
     reg signed [63:0] q3x [0:1], q4x [0:1];
     reg signed [31:0] q5x [0:1], q6x [0:1];
+    reg signed [31:0] o7 [0:1];
     reg [7:0] c7 [0:1];
 
     always @(posedge clk or negedge rst_n) begin
@@ -524,6 +606,7 @@ module npu_core (
                 d_addr <= pend_addr;
                 d_vc <= pend_vc;
                 d_blk <= pend_blk;
+                d_grp <= pend_grp;
             end else if (d_step) begin
                 dp <= dp + 3'd1;
                 if (dp == 3'd7) begin
@@ -532,7 +615,7 @@ module npu_core (
                     if ({1'b0, dr} == d_rows - 5'd1) drain_busy <= 0;
                 end
             end
-            inflight <= inflight + {2'd0, d_step && dp == 3'd0} - {2'd0, row_push};
+            inflight <= inflight + {2'd0, d_step && dp == 3'd0} - {2'd0, row_done};
         end
     end
 
@@ -547,7 +630,11 @@ module npu_core (
     end
     wire signed [63:0] q4n_r [0:1];
     wire signed [31:0] q5_res [0:1];
-    wire signed [31:0] q6_c [0:1];
+    wire signed [31:0] c_res [0:1];
+    // min(max(o, amin), amax) with both compares side by side (amin and amax
+    // change only while the core is idle)
+    reg signed [31:0] lo_val;
+    always @(posedge clk) lo_val <= amin > amax ? amax : amin;
     genvar gq;
     generate
         for (gq = 0; gq < 2; gq = gq + 1) begin : rq
@@ -556,9 +643,7 @@ module npu_core (
             wire signed [31:0] rem = q5x[gq] & q5_mask;
             wire signed [31:0] thr = (q5_mask >>> 1) + $signed({31'd0, q5x[gq][31]});
             assign q5_res[gq] = (q5x[gq] >>> rs) + $signed({31'd0, rem > thr});
-            wire signed [31:0] o = q6x[gq] + zp;
-            wire signed [31:0] lo = o < amin ? amin : o;
-            assign q6_c[gq] = lo > amax ? amax : lo;
+            assign c_res[gq] = o7[gq] < amin ? lo_val : o7[gq] > amax ? amax : o7[gq];
         end
     endgenerate
 
@@ -569,9 +654,11 @@ module npu_core (
         end else begin
             qv[1] <= d_step;
             qp[1] <= dp; qe[1] <= dp == 3'd7; qa[1] <= d_addr; qn[1] <= d_vc; qb[1] <= d_blk;
+            qr[1] <= dr; qg[1] <= d_grp;
             for (qi = 2; qi <= NS; qi = qi + 1) begin
                 qv[qi] <= qv[qi - 1]; qp[qi] <= qp[qi - 1]; qe[qi] <= qe[qi - 1];
                 qa[qi] <= qa[qi - 1]; qn[qi] <= qn[qi - 1]; qb[qi] <= qb[qi - 1];
+                qr[qi] <= qr[qi - 1]; qg[qi] <= qg[qi - 1];
             end
         end
     end
@@ -603,8 +690,9 @@ module npu_core (
             q4x[ql] <= q3x[ql];
             q5x[ql] <= q4n_r[ql][62:31];
             q6x[ql] <= q5_res[ql];
-            // 9: zero point + activation clamp
-            c7[ql] <= q6_c[ql][7:0];
+            // 9: zero point; 10: activation clamp
+            o7[ql] <= q6x[ql] + zp;
+            c7[ql] <= c_res[ql][7:0];
         end
     end
 
@@ -616,7 +704,20 @@ module npu_core (
         row_next[16*qp[NS] +: 16] = {c7[1], c7[0]};
     end
     always @(posedge clk) if (qv[NS]) rowbuf <= row_next;
-    assign row_push = qv[NS] && qe[NS];
+    assign row_done = qv[NS] && qe[NS];
+    assign row_push = row_done && !ffx;
+    // ffx: one stage before the big X buffer and bitmap write ports; rec_blk and
+    // rec_pair hold the address of the same values.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) dx_v <= 0;
+        else dx_v <= ffx && qv[NS];
+    end
+    always @(posedge clk) begin
+        dx_grp <= qg[NS];
+        dx_row <= qr[NS];
+        dx_byte <= {c7[1], c7[0]};
+        dx_nz <= {c7[1] != zp[7:0], c7[0] != zp[7:0]};
+    end
     wire [1:0] rec_set;
     assign rec_set[0] = {1'b0, qp[NS], 1'b0} < qn[NS] && c7[0] != zp[7:0];
     assign rec_set[1] = {1'b0, qp[NS], 1'b1} < qn[NS] && c7[1] != zp[7:0];
@@ -656,14 +757,14 @@ module npu_core (
     assign row_vc = fifo[f_rd][164:160];
 
     assign idle = !run && !cap_pending && !p_hold && !drain_busy && inflight == 0 &&
-                  !c1v && !c2v && !c3v && !c4v && !c5v && !c6v && !c7v && f_count == 0 && !rec_we;
+                  !c1v && !c2v && !c3v && !c4v && !c5v && !c6v && !c7v && f_count == 0 && !rec_we && !dx_v;
 endmodule
 
 
 // Two INT8 products that share a weight, m = (x_hi * 2^16 + x_lo) * w, summed
 // over the two lanes of a clk cycle: p loads lane 0's m on the edge aligned
 // with clk and adds lane 1's on the next, then holds it for the fabric.
-// All registers are in the DSP48 (AREG = BREG = 2, MREG, PREG).
+// All registers are in the DSP48 (AREG, BREG, MREG, PREG).
 (* use_dsp = "yes" *)
 module npu_mac (
     input  wire               clk2x,
@@ -672,15 +773,13 @@ module npu_mac (
     input  wire signed [7:0]  b,
     output reg  signed [32:0] p
 );
-    reg signed [24:0] a1, a2;
-    reg signed [7:0] b1, b2;
+    reg signed [24:0] a1;
+    reg signed [7:0] b1;
     reg signed [32:0] m;
     always @(posedge clk2x) begin
         a1 <= a;
         b1 <= b;
-        a2 <= a1;
-        b2 <= b1;
-        m <= a2 * b2;
+        m <= a1 * b1;
         p <= (load ? 33'sd0 : p) + m;
     end
 endmodule
