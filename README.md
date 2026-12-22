@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 95 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 100 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 95 MHz (WNS +0.126 ns, WHS +0.007 ns).
+All 5 public cases pass. Timing is met at 100 MHz (WNS +0.147 ns, WHS +0.006 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 80 ms** (399 ms for all 5; 76 to 83 ms per sample, 7.6M cycles on average at 95 MHz) |
+| This design | **about 76 ms** (382 ms for all 5; 73 to 79 ms per sample, 7.6M cycles on average at 100 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -144,7 +144,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
 | LayerNorm in fewer passes | The MUL of offset = beta − mean × gain and of out = x × gain + offset runs in a multiplier in front of the EW unit, so each takes one pass instead of two. The squared-difference pass handles the two halves of a row at the same time. In simulation, a row takes about 550 cycles instead of 800. |
 
-### NPU pipeline changes for 70 to 95 MHz
+### NPU pipeline changes for 70 to 100 MHz
 
 Each change shortens a path that was too long. None changes a result.
 
@@ -172,6 +172,13 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_core.v`: the group-skip scan reads two bitmap words (8 k) per cycle, so that it keeps ahead of an array that takes two k per cycle.
 - `npu_core.v`: every X and W buffer bank has its own copy of the read address register. One register driving block RAMs all over the chip was a critical path made of routing alone. The GEMM offsets are registered once more before their product.
 - `npu_row.v`: the softmax's second read port and the LayerNorm's second half-row share one address adder, with the choice in its operands.
+- `NPU.v`: the command queue is distributed RAM instead of 16 entries of flip-flops, and the row unit's table write port is registered. Tables are only read by jobs that start later.
+- `npu_row.v`, LayerNorm: the offset-cache lookup has its own state, which adds one cycle per row.
+- `npu_row.v`, softmax: the row sum's leading-zero count and the output rounding mask are registered before they are used.
+- `npu_loader.v`: the data lane select no longer waits for the row-length test, which only gates the write.
+- `npu_ew.v`: the multipliers' parameters are read from the slot table one stage early, like the rounding parameters.
+- `npu_core.v`: each DSP of the array has its own register for the accumulate select, placed beside it. The select has only half an NPU cycle to reach the DSP.
+- `build_SoC.tcl`: placement uses the `ExtraNetDelay_high` directive. With the same sources, the strategy's default placement and `ExtraTimingOpt` missed 100 MHz by 0.03 to 0.07 ns.
 
 ## Software
 
@@ -187,7 +194,7 @@ The NPU has no hardware cache coherence.
 - After a job, it invalidates the output lines (`cbo.inval`).
 - Inside the fused encoder layers, the full write-back runs only before the first layer. Later layers read and write only NPU-written buffers, so they clean just the one CPU-written softmax row of a degenerate layer (`cbo.clean` per line). A `fence.i` costs about 3000 cycles and also empties the I-cache.
 
-### CPU changes for 65 to 95 MHz
+### CPU changes for 65 to 100 MHz
 
 The CPU's critical paths ran from the branch and D-cache decisions into the frontend's enables and into the D-cache RAMs. These changes in `Platform/hw/srcs/sources_1/imports/` fix this:
 

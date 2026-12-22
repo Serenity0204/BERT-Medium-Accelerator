@@ -500,11 +500,15 @@ module npu_core (
     reg t = 1'b0;
     always @(posedge clk) t <= ~t;
     reg t1 = 1'b0;
-    // ph drives every operand mux and the DSPs' accumulate select.
+    // ph drives every operand mux.
     (* max_fanout = 32 *) reg ph = 1'b0;
+    // ph one cycle later, for the DSPs' accumulate select. ph repeats every
+    // two cycles, so npu_mac's own register of ph_q equals ph again.
+    (* max_fanout = 32 *) reg ph_q = 1'b0;
     always @(posedge clk2x) begin
         t1 <= t;
         ph <= t != t1;
+        ph_q <= ph;
     end
 
     wire signed [32:0] p_dsp [0:127];
@@ -524,7 +528,7 @@ module npu_core (
         end
         for (r = 0; r < 8; r = r + 1) begin : row
             for (c = 0; c < 16; c = c + 1) begin : col
-                npu_mac mac (.clk2x(clk2x), .load(ph), .a(mac_a[r]), .b(mac_b[c]), .p(p_dsp[16*r + c]));
+                npu_mac mac (.clk2x(clk2x), .load_q(ph_q), .a(mac_a[r]), .b(mac_b[c]), .p(p_dsp[16*r + c]));
                 npu_acc2 acc (.clk(clk), .p(p_dsp[16*r + c]), .clr(c6f),
                               .lo(p_out[32*r + c]), .hi(p_out[32*r + 16 + c]));
             end
@@ -785,7 +789,7 @@ endmodule
 (* use_dsp = "yes" *)
 module npu_mac (
     input  wire               clk2x,
-    input  wire               load,
+    input  wire               load_q,   // load, one cycle early
     input  wire signed [24:0] a,
     input  wire signed [7:0]  b,
     output reg  signed [32:0] p
@@ -793,7 +797,12 @@ module npu_mac (
     reg signed [24:0] a1;
     reg signed [7:0] b1;
     reg signed [32:0] m;
+    // A register per DSP, placed beside it: the select's setup time (2.4 ns)
+    // leaves little for routing in half a clk cycle. dont_touch keeps
+    // synthesis from merging the copies.
+    (* dont_touch = "true" *) reg load = 1'b0;
     always @(posedge clk2x) begin
+        load <= load_q;
         a1 <= a;
         b1 <= b;
         m <= a1 * b1;

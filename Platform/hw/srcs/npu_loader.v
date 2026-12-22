@@ -414,6 +414,7 @@ module npu_loader (
     reg [11:0] t_row, t_grp;
     reg [1:0] t_mis;
     reg [10:0] t_widx;
+    reg t_first;                     // t_widx == 0, registered (95 MHz)
     reg [3:0] t_mk;
     reg t_keep;                      // merged mode: this row is kept
     always @(posedge clk or negedge rst_n) begin
@@ -428,6 +429,7 @@ module npu_loader (
         t_grp <= s_grp;
         t_mis <= s_mis;
         t_widx <= s_widx;
+        t_first <= s_widx == 11'd0;
         t_mk <= mask_data[4 * s_widx[1:0] +: 4];
         t_keep <= !m_gather || mask_data[s_korig[3:0]];
     end
@@ -453,7 +455,7 @@ module npu_loader (
     assign mask_addr = m_merge ? s_korig[10:4] : s_widx[8:2];
     // merged mode: kept rows of this burst before the current one
     reg [11:0] kc;
-    wire [11:0] kc_cur = t_widx == 11'd0 ? 12'd0 : kc;
+    wire [11:0] kc_cur = t_first ? 12'd0 : kc;
     wire [11:0] t_prow = t_row + kc_cur;
     wire [11:0] w_row = (m_merge && !m_full) ? t_prow : t_row;
     wire w_ok = !m_merge || t_keep;
@@ -463,7 +465,7 @@ module npu_loader (
     reg [35:0] u_k4;
     wire [3:0] mk = t_mk;
     reg [11:0] rank;                 // kept bytes before this beat in the row
-    wire [11:0] rbase = t_widx == 11'd0 ? 12'd0 : rank;
+    wire [11:0] rbase = t_first ? 12'd0 : rank;
     wire [2:0] pre [0:3];
     assign pre[0] = 3'd0;
     assign pre[1] = {2'd0, mk[0]};
@@ -482,12 +484,15 @@ module npu_loader (
                 bl[b] = 2'd0;
                 bk[b] = 13'd0;
                 bok[b] = 1'b0;
+                // At most one kept lane matches a sub-bank. The row-length
+                // test only gates the write (bok), so the data select does
+                // not wait for it (95 MHz); without a write, bl and bk are
+                // not used.
                 for (j = 0; j < 4; j = j + 1) begin
-                    if (mk[j] && ((rbase[1:0] + pre[j][1:0]) == b[1:0]) &&
-                        ({t_widx, 2'b00} + j < {2'd0, m_len})) begin
+                    if (mk[j] && ((rbase[1:0] + pre[j][1:0]) == b[1:0])) begin
                         bl[b] = j[1:0];
                         bk[b] = {1'b0, rbase} + {10'd0, pre[j]};
-                        bok[b] = 1'b1;
+                        bok[b] = {t_widx, 2'b00} + j < {2'd0, m_len};
                     end
                 end
             end else begin

@@ -131,7 +131,13 @@ module npu_ew (
     reg signed [31:0] k_r1, k_r2, k_ro;
     // Output zero point and clamp bounds of S13, likewise read one stage early.
     reg signed [31:0] z_zo, z_min, z_max;
+    // The multipliers' slot-table reads, likewise one stage early: table mux ->
+    // DSP was one path (95 MHz).
+    reg signed [31:0] m1_q, m2_q, mo_q;
     always @(posedge clk) begin
+        m1_q <= p_m1[slot_q];
+        m2_q <= p_m2[slot_q];
+        mo_q <= p_mo[sl[7]];
         e_r1 <= p_r1[sl[3]];
         e_r2 <= p_r2[sl[3]];
         e_ro <= p_ro[sl[10]];
@@ -152,8 +158,8 @@ module npu_ew (
             s1a[i] <= $signed({{2{a4_q[8*i + 7]}}, a4_q[8*i +: 8]}) + p_oa[slot_q];
             s1b[i] <= $signed({{2{b4_q[8*i + 7]}}, b4_q[8*i +: 8]}) + p_ob[slot_q];
             // S2: products
-            s2a[i] <= s1a[i] * p_m1[sl[1]];
-            s2b[i] <= s1b[i] * p_m2[sl[1]];
+            s2a[i] <= s1a[i] * m1_q;
+            s2b[i] <= s1b[i] * m2_q;
             s2p[i] <= s1a[i] * s1b[i];
             // S3: input pre-shift
             s3a[i] <= {{22{s2a[i][41]}}, s2a[i]} <<< p_l1[sl[2]];
@@ -178,7 +184,7 @@ module npu_ew (
             s7q[i] <= raw2;
             s8x[i] <= s7q[i] <<< p_lo[sl[7]];
             // S9, S10: output multiply (two register stages for the DSP cascade)
-            s9m[i] <= s8x[i] * p_mo[sl[8]];
+            s9m[i] <= s8x[i] * mo_q;
             s10m[i] <= s9m[i];
             // S11, S12, S13
             s11t[i] <= srdhm_finish(s10m[i]);

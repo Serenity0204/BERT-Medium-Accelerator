@@ -154,7 +154,9 @@ module NPU (
 
     // ---------------- command queue ----------------
     localparam QD = 16;
-    reg [70:0] queue [0:QD-1];
+    // distributed RAM (written in its own block below): the command registers
+    // then feed one write port instead of 16 entries of flip-flops (95 MHz)
+    (* ram_style = "distributed" *) reg [70:0] queue [0:QD-1];
     reg [3:0] q_wr;
     (* max_fanout = 24 *) reg [3:0] q_rd;
     reg [4:0] q_count;
@@ -314,6 +316,23 @@ module NPU (
     wire [31:0] ew_result;
     wire [11:0] ew_sum;
     reg tab_we;
+    // The row unit's table write port, one cycle behind the command registers,
+    // which are far from the tables (95 MHz). Tables are only read by row jobs
+    // started later: a job is queued and dispatched, so it cannot start in the
+    // cycle of a write.
+    reg tab_we_q;
+    reg [3:0] tab_sel_q;
+    reg [9:0] tab_idx_q;
+    reg [31:0] tab_val_q;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) tab_we_q <= 1'b0;
+        else tab_we_q <= tab_we;
+    end
+    always @(posedge clk) begin
+        tab_sel_q <= r_rs2[19:16];
+        tab_idx_q <= r_rs2[9:0];
+        tab_val_q <= r_rs1;
+    end
     npu_ew ew (
         .clk(clk), .rst_n(rst_n), .cfg_we(ew_cfg_we), .cfg_slot(r_rs2[6:4]),
         .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1),
@@ -328,7 +347,7 @@ module NPU (
         .a_base(row_a), .a_stride(cfg_row_as), .b_base(row_b), .b_stride(cfg_row_bs),
         .o_base(cfg_row_o), .o_stride(cfg_row_os), .rows(cfg_row_rows), .words(cfg_row_words),
         .slot_cfg(cfg_row_slot), .fwd(cfg_row_fwd), .busy(row_busy), .err_pulse(row_err),
-        .tab_we(tab_we), .tab_sel(r_rs2[19:16]), .tab_idx(r_rs2[9:0]), .tab_val(r_rs1),
+        .tab_we(tab_we_q), .tab_sel(tab_sel_q), .tab_idx(tab_idx_q), .tab_val(tab_val_q),
         .ld_start(rowu_ld_start), .ld_base(rowu_ld_base), .ld_len(rowu_ld_len), .ld_busy(ld_busy),
         .rb_we(rb_we), .rb_addr(rb_addr), .rb_data(rb_data),
         .ew_push(rowu_push), .ew_slot(rowu_slot), .ew_a(rowu_a), .ew_b(rowu_b),
@@ -362,10 +381,12 @@ module NPU (
     wire dispatch = !q_empty && can_go && lock_ok;
 
     // ---------------- CPU request ----------------
+    // (NPU_start never comes while a request is pending)
     reg [2:0] err;
     wire r_npu = r_f3 == 3'd4;
     wire r_queued = r_npu && r_f7[6:4] <= OP_RUN;
     wire push = req && r_queued && !q_full;
+    always @(posedge clk) if (push && !NPU_start) queue[q_wr] <= {r_f7, r_rs1, r_rs2};
     wire all_idle = q_empty && units_idle;
 
     always @(posedge clk or negedge rst_n) begin
@@ -438,7 +459,6 @@ module NPU (
                     req <= 0;
                 end else if (r_queued) begin
                     if (!q_full) begin
-                        queue[q_wr] <= {r_f7, r_rs1, r_rs2};
                         q_wr <= q_wr + 4'd1;
                         NPU_out <= 0;
                         NPU_done <= 1;

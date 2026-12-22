@@ -1,7 +1,7 @@
 {
   "design": {
     "design_info": {
-      "boundary_crc": "0xD3174A40B1D98D9F",
+      "boundary_crc": "0xD3174A40815C4C55",
       "device": "xc7a100tcsg324-1",
       "gen_directory": "../../../../CUSTOM_SoC.gen/sources_1/bd/MMIO",
       "name": "MMIO",
@@ -252,7 +252,7 @@
             "value_src": "ip_prop"
           },
           "FREQ_HZ": {
-            "value": "95000000",
+            "value": "100000000",
             "value_src": "ip_prop"
           },
           "PHASE": {
@@ -478,7 +478,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "ID_WIDTH": {
@@ -685,7 +685,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "PHASE": {
@@ -766,7 +766,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "ID_WIDTH": {
@@ -1077,7 +1077,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "PHASE": {
@@ -1224,7 +1224,7 @@
             "value": "115200"
           },
           "C_S_AXI_ACLK_FREQ_HZ": {
-            "value": "95000000"
+            "value": "100000000"
           }
         }
       },
@@ -1381,7 +1381,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "ID_WIDTH": {
@@ -1688,7 +1688,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "PHASE": {
@@ -1778,7 +1778,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "ID_WIDTH": {
@@ -1976,7 +1976,7 @@
                 "value_src": "constant"
               },
               "FREQ_HZ": {
-                "value": "95000000",
+                "value": "100000000",
                 "value_src": "ip_prop"
               },
               "PHASE": {
@@ -2109,31 +2109,31 @@
         "inst_hier_path": "clk_wiz_0",
         "parameters": {
           "CLKOUT1_JITTER": {
-            "value": "116.196"
+            "value": "114.829"
           },
           "CLKOUT1_PHASE_ERROR": {
-            "value": "101.231"
+            "value": "98.575"
           },
           "CLKOUT1_REQUESTED_OUT_FREQ": {
             "value": "200.000"
           },
           "CLKOUT2_JITTER": {
-            "value": "133.902"
+            "value": "130.958"
           },
           "CLKOUT2_PHASE_ERROR": {
-            "value": "101.231"
+            "value": "98.575"
           },
           "CLKOUT2_REQUESTED_OUT_FREQ": {
-            "value": "95.0"
+            "value": "100.0"
           },
           "CLKOUT2_USED": {
             "value": "true"
           },
           "MMCM_CLKFBOUT_MULT_F": {
-            "value": "9.500"
+            "value": "10.000"
           },
           "MMCM_CLKOUT0_DIVIDE_F": {
-            "value": "4.750"
+            "value": "5.000"
           },
           "MMCM_CLKOUT1_DIVIDE": {
             "value": "10"

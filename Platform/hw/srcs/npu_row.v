@@ -146,6 +146,17 @@ module npu_row (
         end
     endfunction
 
+    // rdbp with the mask (1 << e) - 1 already made
+    function signed [31:0] rdbp_k(input signed [31:0] x, input [4:0] e, input signed [31:0] mask);
+        reg signed [31:0] rem, thr, shr;
+        begin
+            rem = x & mask;
+            thr = (mask >>> 1) + $signed({31'd0, x[31]});
+            shr = x >>> e;
+            rdbp_k = shr + $signed({31'd0, rem > thr});
+        end
+    endfunction
+
     function signed [11:0] bytesum(input [31:0] w);
         bytesum = $signed({{4{w[7]}}, w[7:0]}) + $signed({{4{w[15]}}, w[15:8]}) +
                   $signed({{4{w[23]}}, w[23:16]}) + $signed({{4{w[31]}}, w[31:24]});
@@ -321,7 +332,8 @@ module npu_row (
     localparam S_IDLE = 5'd0, S_WAIT = 5'd1, S_MEAN = 5'd2, S_P1 = 5'd3, S_VAR = 5'd4,
                S_P2 = 5'd5, S_P3 = 5'd6, S_P4 = 5'd7, S_P5 = 5'd8, S_P6 = 5'd9,
                S_EW = 5'd10, S_NEXT = 5'd11, S_INV = 5'd12, S_X1 = 5'd13, S_X2 = 5'd14,
-               S_X3 = 5'd15, S_XR = 5'd16, S_XM = 5'd17, S_ADD = 5'd18, S_OC = 5'd19;
+               S_X3 = 5'd15, S_XR = 5'd16, S_XM = 5'd17, S_ADD = 5'd18, S_OC = 5'd19,
+               S_OCL = 5'd20;
     reg [4:0] st;
     reg [7:0] pr_row;
     wire s = pr_row[0];
@@ -343,8 +355,10 @@ module npu_row (
     always @(posedge clk) thr <= thr_c;
     wire signed [17:0] key = st == S_MEAN ? xsum[s] : sum2;
     wire [8:0] inv_e = inv_lut[lo];   // tables are indexed by value + 128
-    // lookup in S_INV, used in S_OC (tags are unique: an entry is added only on a miss)
-    wire [15:0] oc_key = {inv_e[7:0], mean};
+    // lookup in S_OCL, used in S_OC (tags are unique: an entry is added only on
+    // a miss). A cycle of its own: variance index -> inv table -> 16 tag
+    // compares was one long path (95 MHz).
+    wire [15:0] oc_key = {r_inv, mean};
     reg oc_hit_c;
     reg [3:0] oc_hit_ec;
     integer oi;
@@ -369,6 +383,7 @@ module npu_row (
     reg signed [7:0] x_max;
     reg [31:0] x_sum;
     reg [5:0] x_exp;               // RDBP exponent = num_bits_over_unit + 23
+    reg signed [31:0] x_mask;
     reg signed [31:0] x_scale;
     // output flush, overlapped with the next row
     reg fl_active;
@@ -382,10 +397,14 @@ module npu_row (
     reg xm_pend;
     // The sum and output passes take two columns per cycle: lane 0 column
     // x_i (even there), lane 1 column x_i + 1. The max pass takes one.
-    wire [8:0] x_byte = {1'b0, x_i} + {7'd0, mis[s]};
+    // mis[s], registered: s and the row's mis are settled from S_WAIT on, a
+    // cycle before the first pass uses them (95 MHz)
+    reg [1:0] mis_s;
+    always @(posedge clk) mis_s <= mis[s];
+    wire [8:0] x_byte = {1'b0, x_i} + {7'd0, mis_s};
     wire [8:0] x_byte1 = x_byte + 9'd1;
     assign r1_a = m_smx ? {1'b0, x_i} : {p_push[6:0], 2'b00};
-    assign r1_b = m_smx ? {7'd0, mis[s]} : {m_words[7:1], 2'b00};
+    assign r1_b = m_smx ? {7'd0, mis_s} : {m_words[7:1], 2'b00};
     assign smx_raddr = x_byte[8:2];
     wire [31:0] x_word = rd[{2'b00, s}];
     wire [31:0] x_word1 = rd1[s];
@@ -548,7 +567,10 @@ module npu_row (
             else sat_shl = v <<< e;
         end
     endfunction
-    wire [5:0] sum_clz = clz32(x_sum);
+    // registered (95 MHz): x_sum is complete in the cycle that enters S_XR, so
+    // this is already right in S_XR's first cycle
+    reg [5:0] sum_clz;
+    always @(posedge clk) sum_clz <= clz32(x_sum);
     wire [31:0] sum_norm = x_sum << sum_clz;
 
     always @(posedge clk) begin
@@ -572,9 +594,11 @@ module npu_row (
         q_i5 <= q_i4;
         q_i6 <= q_i5;
         q4r <= m_res;
-        q5r <= rdbp(q4r, x_exp[4:0]);
+        // x_exp is set in S_XR, long before the output pass reads q5r
+        x_mask <= (32'sd1 <<< x_exp[4:0]) - 32'sd1;
+        q5r <= rdbp_k(q4r, x_exp[4:0], x_mask);
         q4r1 <= m_res1;
-        q5r1 <= rdbp(q4r1, x_exp[4:0]);
+        q5r1 <= rdbp_k(q4r1, x_exp[4:0], x_mask);
         // lane 0 writes column p1_i (odd only in the one-wide max pass), lane 1 column p1_i + 1
         if (p1v && !p1_i[0]) vbuf0[p1_i[6:1]] <= p1_val;
         if (p1v1 || (p1v && p1_i[0])) vbuf1[p1_i[6:1]] <= p1v1 ? p1_val1 : p1_val;
@@ -845,11 +869,14 @@ module npu_row (
                     r_inv <= inv_e[7:0];
                     r_gain_ok <= prev_ok && inv_e[7:0] == prev_inv;
                     r_same <= prev_ok && inv_e[7:0] == prev_inv && mean == prev_mean;
-                    r_hit <= oc_hit_c;
-                    r_hit_e <= oc_hit_ec;
                     prev_ok <= 1;
                     prev_inv <= inv_e[7:0];
                     prev_mean <= mean;
+                    st <= S_OCL;
+                end
+                S_OCL: begin
+                    r_hit <= oc_hit_c;
+                    r_hit_e <= oc_hit_ec;
                     st <= S_OC;
                 end
                 S_OC: begin
