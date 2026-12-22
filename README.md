@@ -30,21 +30,21 @@ Cycles per inference, measured on the board with the phase profiler (`APP_DEFINE
 
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
-| FFN1 | 4.02M | At the MAC limit: 7 × 125 × 512 × 2048 MAC / 256 per cycle, plus one row in the last layer |
-| FFN2 | 1.70M | k-skip, per-group k-skip and merged W bursts; 2.44M with the k-skip alone, 4.1M without any skip |
-| LN2 (ADD+LayerNorm) | 0.76M | |
-| LN1 (ADD+LayerNorm) | 0.74M | |
-| V projection, degenerate layers | 0.83M | 6 layers, at the MAC limit |
-| QKV, real-attention layers | 0.82M | 2 layers, at the MAC limit |
-| P·V and output FC, degenerate layers | 0.65M | One row each, limited by the NPU's 32-bit AXI port |
-| context and output FC, real-attention layers | 0.50M | |
-| softmax | 0.44M | 2 layers × 8 heads × 125 rows |
+| FFN1 | 2.21M | Near the limit of the 32-bit AXI port: 1 MB of weights per layer, 4 bytes per cycle, is 2.10M |
+| FFN2 | 1.25M | k-skip, per-group k-skip, merged W bursts, X straight from FFN1 |
+| V projection, degenerate layers | 0.63M | 6 layers |
+| P·V and output FC, degenerate layers | 0.54M | One row each, limited by the AXI port |
+| LN2 (ADD+LayerNorm) | 0.54M | |
+| QKV, real-attention layers | 0.53M | 2 layers |
+| LN1 (ADD+LayerNorm) | 0.53M | |
+| softmax | 0.46M | 2 layers × 8 heads × 125 rows |
+| context and output FC, real-attention layers | 0.34M | |
 | attention scores | 0.20M | |
-| Prepare tables and other per-layer work | 0.10M | |
-| Embedding (`BertEmbedInt8`) | 0.21M | |
+| Prepare tables and other per-layer work | 0.11M | |
+| Embedding (`BertEmbedInt8`) | 0.13M | |
 | Remaining builtins (pooler, classifier, mask) | 0.16M | |
 
-The profiler waits for the NPU at each phase boundary, so its total is a little higher than a normal run.
+The profiler build prints over the UART inside the inference, so the total it reports is much higher than a normal run's. The printing is not part of the phases above.
 
 DDR runs on the memory controller's own clock, so a DDR access takes more CPU cycles at a higher CPU clock.
 
