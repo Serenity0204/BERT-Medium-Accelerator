@@ -55,8 +55,9 @@ def quantize_multiplier(real):
 def cmd(f7, a, b):
     cmds.append((f7, a & 0xFFFFFFFF, b & 0xFFFFFFFF))
 
-def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0):
+def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0, oblk=0):
     # blk: k-major W stored per 16-column block, block j at wa + j * blk (rows of 16 bytes, ws = 16)
+    # oblk: output stored per 16-column block too, block j at oa + j * oblk (rows os_ bytes apart)
     k4 = (K + 3) // 4
     tc = min(T, 128, (4096 // k4) * 16)
     for t0 in range(0, T, tc):
@@ -73,7 +74,7 @@ def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, 
         if nb > 1:
             lw(1)
         for j in range(nb):
-            cmd(0x30 | (j & 1), BASE + oa + t0 * os_ + 16 * j, min(16, N - 16 * j))
+            cmd(0x30 | (j & 1), BASE + oa + t0 * os_ + j * (oblk or 16), min(16, N - 16 * j))
             if j + 2 < nb:
                 lw(j + 2)
     cmd(0x40, 0, 0)
@@ -283,6 +284,32 @@ def gs_skip_test(name, T, N1, N2, gs=True):
     gemm(T, kp, N2, ya, N1, w2, 16, True, b2, oa, N2, 128, -3, m2, s2, -5, -128, 127, blk=N1 * 16)
     cmd(0x00, 0, 15)
     checks.append((oa, Z, N2, name + f"_b(k'={kp}/{N1})"))
+
+def vblk_test(name, T, K, N, R, n0, n1):
+    # GEMM A writes V per 16-column block [N/16][T][16]; GEMM B reads columns
+    # n0 .. n0 + n1 of it as blocked k-major W (the P.V of an attention layer).
+    X = rng.integers(-128, 128, size=(T, K), dtype=np.int64)
+    W1 = rng.integers(-128, 128, size=(N, K), dtype=np.int64)
+    xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
+    w1 = alloc(W1.size); mem[w1:w1 + W1.size] = W1.astype(np.int8).view(np.uint8).ravel()
+    va = alloc(T * N + 8)
+    m1, s1 = quantize_multiplier(0.0004)
+    V = np.array([[min(max(mbqm(int(a), m1, s1) + 3, -128), 127) for a in row] for row in (X + 5) @ W1.T])
+    gemm(T, K, N, xa, K, w1, K, False, None, va, 16, 5, 0, m1, s1, 3, -128, 127, oblk=T * 16)
+    for j in range(N // 16):
+        checks.append((va + j * T * 16, V[:, 16 * j:16 * j + 16], 16, f"{name}_a{j}"))
+    P = rng.integers(-128, 128, size=(R, T), dtype=np.int64)
+    pa = alloc(P.size); mem[pa:pa + P.size] = P.astype(np.int8).view(np.uint8).ravel()
+    m2, s2 = quantize_multiplier(0.0006)
+    acc = (P + 128) @ (V[:, n0:n0 + n1] - 3)
+    Z = np.array([[min(max(mbqm(int(a), m2, s2) - 7, -128), 127) for a in row] for row in acc])
+    oa = alloc(R * n1 + 8)
+    gemm(R, T, n1, pa, T, va + n0 * T, 16, True, None, oa, n1, 128, -3, m2, s2, -7, -128, 127, blk=T * 16)
+    checks.append((oa, Z, n1, name + "_b"))
+
+if which in ("all", "gs", "vblk"):
+    vblk_test("vblk_deg", 125, 32, 96, 1, 0, 96)
+    vblk_test("vblk_head", 37, 24, 128, 37, 64, 64)
 
 if which in ("gs", "netlist"):
     gs_test("gs_row", 125, 301, 40, 7)

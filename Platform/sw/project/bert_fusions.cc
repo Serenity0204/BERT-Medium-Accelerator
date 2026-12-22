@@ -1272,6 +1272,11 @@ namespace
     {
         const int max_index = L.attn.max_index;
         if (max_index < 0) return kTokens;
+        // One mask value everywhere: a row's max is at most pmax - pmin <= 0 <=
+        // max_index above any column, so no column drops out.
+        int same = 1;
+        while (same < kTokens && mask[same] == mask[0]) ++same;
+        if (same == kTokens) return kTokens;
         int8_t pmin[kTokens], pmax[kTokens];
         for (int j = 0; j < kTokens; ++j)
         {
@@ -1432,18 +1437,33 @@ namespace
         ew_config(6, L.ew_add1);
         ew_config(7, L.ew_add2);
         const FullyConnectedParams* fc = L.fc;
+        // V is stored per 16-column block, [N/16][rows][16], so that P.V reads it
+        // k-major in merged bursts. An unaligned tensor keeps the [rows][N] layout.
+        const bool v_blocked = (reinterpret_cast<uintptr_t>(v) & 15) == 0;
+        auto v_gemm = [&]() {
+            NpuGemm g = Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, v_blocked ? 16 : kWidth, rows, kWidth,
+                             kWidth);
+            if (v_blocked) g.out_block = rows * 16;
+            return g;
+        };
+        // P.V over the N columns of V that start at column n0 (a multiple of 16).
+        auto pv_gemm = [&](const int8_t* p, int ps, int n0, int8_t* dst, int T, int N) {
+            NpuGemm g = Gemm(L.bmm2, p, ps, v + (v_blocked ? n0 * rows : n0), v_blocked ? 16 : kWidth, true, nullptr,
+                             dst, kWidth, T, rows, N);
+            if (v_blocked) g.w_block = rows * 16;
+            return g;
+        };
         PHASE(0);
         if (L.degenerate)
         {
             // V for the kept rows, one P.V row for all heads, one output projection row.
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, kWidth, rows, kWidth, kWidth),
-                                      npu_x_resident(x, kWidth, kWidth, rows)));
+            TF_LITE_ENSURE(ctx, Issue(v_gemm(), npu_x_resident(x, kWidth, kWidth, rows)));
             // The issue returns with the last 16 commands of the V GEMM still
             // queued. Only GEMMs are queued, so the row unit is idle: load the
             // LayerNorm tables while they run.
             LoadLn(L.ln1);
             PHASE(1);
-            TF_LITE_ENSURE(ctx, Issue(Gemm(L.bmm2, g_prob_row, 128, v, kWidth, true, nullptr, ctxv, kWidth, 1, rows, kWidth)));
+            TF_LITE_ENSURE(ctx, Issue(pv_gemm(g_prob_row, 128, 0, ctxv, 1, kWidth)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, 1, kWidth, kWidth)));
             PHASE(2);
         }
@@ -1480,7 +1500,7 @@ namespace
                 npu_row_table(kRowExp0, i, static_cast<uint32_t>(L.attn.exp0[i]));
                 npu_row_table(kRowAccum, i, static_cast<uint32_t>(L.attn.accum[i]));
             }
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, kWidth, rows, kWidth, kWidth), true));
+            TF_LITE_ENSURE(ctx, Issue(v_gemm(), true));
             LoadLn(L.ln1);
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[0], x, kWidth, W(1), kWidth, false, B(2), q, kWidth, R, kWidth, kWidth), R == rows));
             PHASE(5);
@@ -1496,8 +1516,7 @@ namespace
                 TF_LITE_ENSURE(ctx, npu_row_smx_issue(scores + h * TT, kTokens, probs + h * TT, kTokens, R, rows, mono));
             PHASE(7);
             for (int h = 0; h < kHeads; ++h)
-                TF_LITE_ENSURE(ctx, Issue(Gemm(L.bmm2, probs + h * TT, kTokens, v + 64 * h, kWidth, true, nullptr,
-                                               ctxv + 64 * h, kWidth, R, rows, 64)));
+                TF_LITE_ENSURE(ctx, Issue(pv_gemm(probs + h * TT, kTokens, 64 * h, ctxv + 64 * h, R, 64)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, R, kWidth, kWidth)));
             PHASE(8);
         }
@@ -1637,7 +1656,7 @@ namespace
         auto* added = GetTensorData<int8_t>(GetEvalOutput(ctx, node, 2));
 
         int rows = 1;
-        for (int i = 0; i < g_layer_count; ++i) rows = std::max(rows, ActiveRows(*g_layers[i], mask));
+        for (int i = 0; i < g_layer_count && rows < kTokens; ++i) rows = std::max(rows, ActiveRows(*g_layers[i], mask));
         g_rows = rows;
 #ifdef NPU_HOST_EMU
         if (getenv("NPU_EMU_VERBOSE"))

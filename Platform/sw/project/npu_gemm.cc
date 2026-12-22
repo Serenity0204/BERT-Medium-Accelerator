@@ -73,7 +73,9 @@ bool npu_gemm_supported(const NpuGemm& g)
     if (getenv("NPU_EMU_NO_GEMM")) return false;
 #endif
     if (!g.x || !g.w || !g.out || g.T < 1 || g.K < 1 || g.K > 2048 || g.N < 1) return false;
-    if (g.x_stride < g.K || g.x_stride > 0xFFFF || g.out_stride < g.N || g.out_stride > 0xFFFF) return false;
+    if (g.x_stride < g.K || g.x_stride > 0xFFFF || g.out_stride > 0xFFFF) return false;
+    if (g.out_block ? g.out_stride < 16 || g.out_block < (g.T - 1) * g.out_stride + 16 : g.out_stride < g.N)
+        return false;
     if (g.w_stride < 1 || g.w_stride > 0xFFFF) return false;
     if (g.x_offset < -256 || g.x_offset > 255 || g.w_offset < -256 || g.w_offset > 255) return false;
     if (g.shift < -31 || g.shift > 30 || g.multiplier < 0) return false;
@@ -134,6 +136,7 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
         }
 
         const uint32_t out = addr(g.out + t0 * g.out_stride);
+        const int out_step = g.out_block ? g.out_block : 16;   // between 16-column blocks
         auto issue_load = [&](int j) {
             const uint32_t w = g.w_block    ? addr(g.w + j * g.w_block)
                                : g.w_kmajor ? addr(g.w + 16 * j)
@@ -145,7 +148,7 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
         for (int j = 0; j < blocks; ++j)
         {
             const int cols = g.N - 16 * j < 16 ? g.N - 16 * j : 16;
-            run(j, out + 16 * j, cols);
+            run(j, out + j * out_step, cols);
             if (j + 2 < blocks) issue_load(j + 2);
         }
     }
@@ -175,7 +178,9 @@ bool npu_gemm(const NpuGemm& g)
     npu_cache_clean();
     npu_gemm_issue(g);
     const bool ok = npu_wait();
-    npu_cache_invalidate(g.out, static_cast<size_t>(g.T - 1) * g.out_stride + g.N);
+    const int last = (g.N - 1) / 16;   // last 16-column block
+    const size_t end = g.out_block ? static_cast<size_t>(last) * g.out_block + (g.N - 16 * last) : g.N;
+    npu_cache_invalidate(g.out, static_cast<size_t>(g.T - 1) * g.out_stride + end);
     return ok;
 }
 

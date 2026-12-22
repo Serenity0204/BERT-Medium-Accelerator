@@ -42,4 +42,33 @@ $(BUILD)/debug_log.o:
 	printf '#include <stdio.h>\nextern "C" void DebugLog(const char* s){fputs(s,stdout);}\n' > $(BUILD)/debug_log.cc
 	$(CXX) -c $(BUILD)/debug_log.cc -o $@
 
-.PHONY: all run
+.PHONY: all run random_check
+
+# Random-input equivalence: the fused model on the NPU emulator against the
+# original model on the reference kernels, COUNT samples per seed in SEEDS,
+# JOBS seeds at a time. The outputs must be bit-identical.
+SEEDS ?= 1 2 3 4
+COUNT ?= 5
+JOBS  ?= 4
+RC      := $(BUILD)/random_check
+RC_OBJS := $(filter-out $(BUILD)/app/host/main_host.o $(BUILD)/model_blob.o,$(OBJS)) $(BUILD)/app/host/random_check.o
+# No NPU_EMU_NO_COPY: the patched TRANSPOSE kernel has no fallback when the copy
+# is refused. Its copies stay on the emulator's identity GEMM.
+REF_ENV := NPU_EMU_NO_GEMM=1 NPU_EMU_NO_EWU=1
+
+$(RC)/blob_npu.o: BLOB := models/bert_npu.tflite
+$(RC)/blob_ref.o: BLOB := models/bert_medium_int8.tflite
+$(RC)/blob_npu.o: models/bert_npu.tflite
+$(RC)/blob_ref.o: models/bert_medium_int8.tflite
+$(RC)/blob_npu.o $(RC)/blob_ref.o: host/model_blob.S
+	@mkdir -p $(RC)
+	$(CC) -c -DMODEL_PATH='"$(abspath $(BLOB))"' host/model_blob.S -o $@
+
+$(RC)/npu $(RC)/ref: $(RC)/%: $(RC_OBJS) $(RC)/blob_%.o
+	@$(CXX) -no-pie -o $@ $^ -lm
+
+random_check: $(RC)/npu $(RC)/ref
+	printf '%s\n' $(SEEDS) | xargs -P $(JOBS) -I{} sh -c \
+	    '$(RC)/npu {} $(COUNT) > $(RC)/npu_{}.txt && $(REF_ENV) $(RC)/ref {} $(COUNT) > $(RC)/ref_{}.txt'
+	@for s in $(SEEDS); do cat $(RC)/npu_$$s.txt; diff $(RC)/npu_$$s.txt $(RC)/ref_$$s.txt || exit 1; done
+	@echo "random_check: all outputs identical (seeds $(SEEDS), $(COUNT) samples each)"

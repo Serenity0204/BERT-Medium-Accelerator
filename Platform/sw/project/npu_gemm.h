@@ -18,6 +18,9 @@
 // w_kmajor and w_block != 0, W is stored per block of 16 output columns:
 // block j at w + j * w_block holds [K][16] (w_stride = 16, w 16-byte aligned),
 // and the NPU fetches runs of rows in single bursts.
+// With out_block != 0 the output is stored per block of 16 columns too: block j
+// at out + j * out_block, its rows out_stride (>= 16) bytes apart. With
+// out_stride 16 that is the w_block layout of a later k-major read.
 struct NpuGemm
 {
     const int8_t* x;
@@ -29,6 +32,7 @@ struct NpuGemm
     const int32_t* bias;
     int8_t* out;
     int out_stride;
+    int out_block;
     int T, K, N;
     int32_t x_offset, w_offset;
     int32_t multiplier;
