@@ -17,12 +17,12 @@ Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 90 MHz (WNS +0.102 ns, WHS +0.006 ns).
+All 5 public cases pass. Timing is met at 90 MHz (WNS +0.037 ns, WHS +0.007 ns).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 124 ms** (619 ms for all 5; 119 to 129 ms per sample, 11.1M cycles on average at 90 MHz) |
+| This design | **about 96 ms** (481 ms for all 5; 92 to 100 ms per sample, 8.7M cycles on average at 90 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -104,12 +104,12 @@ These tables are built once, in each operator's Prepare. None of them depends on
 The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR through the existing AXI master, with no change to the AXI interface or the memory map.
 
 - The CPU queues commands with CUSTOM-0 (funct3 = 4) into a 16-entry queue, so it only stalls on WAIT.
-- The NPU uses the CPU clock; it has no clock domain of its own.
+- The NPU uses the CPU clock. Only the MAC array's DSP48s run at twice that clock, from an MMCM inside the NPU (`npu_clk2x.v`), with edges aligned to the CPU clock.
 
 | Unit | File | Role |
 |---|---|---|
 | Loader | `npu_loader.v` | Burst DMA from DDR into the X and W buffers, with an optional bias row, k-mask gather, merged bursts for contiguous W rows, and the per-group skip bits of each X load |
-| Core | `npu_core.v` | 16 × 16 INT8 MAC array (256 MAC/cycle) with TFLM-exact requantization |
+| Core | `npu_core.v` | 16 × 16 INT8 MAC array at 2x clock (512 MAC/cycle) with TFLM-exact requantization |
 | K-mask | `npu_kmask.v` | Records which FFN1 outputs are non-zero, for the FFN2 k-skip |
 | Writer | `npu_writer.v` | Writes INT8 output rows of any length and alignment back to DDR |
 | EW unit | `npu_ew.v` | 4-lane elementwise MUL / ADD / SUB / squared-difference with TFLM rounding |
@@ -120,6 +120,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | Optimization | What it does |
 |---|---|
 | DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 16 array uses 184 of the 240 DSPs. |
+| Double-pumped array | The DSPs run at twice the NPU clock and take two k per cycle. Each sums the two products in its P register, which the fabric accumulators read once per NPU cycle. |
 | Double-buffered W | The loader fills one W buffer while the array reads the other. |
 | Exact FFN2 k-skip | An FFN1 output channel that is at the zero point for every token (clamped by the fused activation) adds nothing to FFN2. The k-mask records these channels while FFN1 runs, for each input. FFN2 then drops those columns of X and fetches only the kept rows of the k-major W2. The result is exact for any input. |
 | Per-group k-skip (FFN2) | While X loads, the loader marks for each group of 16 tokens which k have a nonzero x + x_offset in some token of the group. FFN2's RUN then runs each group only over its marked k. The offset correction uses the number of k actually run, so the result stays exact. About half of FFN2's MACs are skipped. |

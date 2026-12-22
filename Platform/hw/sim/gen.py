@@ -327,6 +327,78 @@ if which in ("all", "xupper", "netlist"):
 if which in ("all", "small"):
     test("small_n2", 1, 512, 2, xoff=0, real=0.0002, zp=-128)
 
+def dp_run(name, X, W, xoff, woff, real, gs=False):
+    # GEMM of the given X [T][K] and W [N][K]
+    T, K = X.shape
+    N = W.shape[0]
+    Wm = np.zeros((N + 16, K), dtype=np.int64)
+    Wm[:N] = W
+    xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
+    wa = alloc(Wm.size); mem[wa:wa + Wm.size] = Wm.astype(np.int8).view(np.uint8).ravel()
+    B = rng.integers(-500, 500, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    ba = alloc(4 * B.size); mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
+    oa = alloc(T * N + 8)
+    mult, shift = quantize_multiplier(real)
+    acc = (X + xoff) @ (W + woff).T + B[:N]
+    Z = np.array([[min(max(mbqm(int(acc[t, n]), mult, shift) + 1, -128), 127) for n in range(N)] for t in range(T)])
+    if gs:
+        cmd(0x00, 0x8, 15)
+    gemm(T, K, N, xa, K, wa, K, False, ba, oa, N, xoff, woff, mult, shift, 1, -128, 127)
+    if gs:
+        cmd(0x00, 0, 15)
+    checks.append((oa, Z, N, name))
+
+# Two k per cycle: odd and short K, and operands at the ends of the range. Two
+# lanes of -128 * -128 make a low half of +32768 in the DSP's sum, which reads
+# as 0x8000. The multiplier keeps outputs mid-range, so an error of 65536 shows.
+def dp_test(K, T=20, N=32):
+    lo = np.full((T, K), -128, dtype=np.int64)
+    dp_run(f"dp_min_k{K}", lo, np.full((N, K), -128, dtype=np.int64), 0, 0, 100 / (K * 16384))
+    ends = np.array([-128, 127], dtype=np.int64)
+    dp_run(f"dp_mix_k{K}", rng.choice(ends, size=(T, K), p=[0.7, 0.3]), rng.choice(ends, size=(N, K), p=[0.7, 0.3]),
+           3, -2, 60 / (math.sqrt(K) * 16384))
+    dp_run(f"dp_rand_k{K}", rng.integers(-128, 128, size=(T, K)), rng.integers(-128, 128, size=(N, K)),
+           9, -5, 40 / (math.sqrt(K) * 5000))
+
+def dp_gs_test(name, T, K, N, xoff, woff, low):
+    # per group, the k/4 words have 0 to 4 set bits; every group's total is odd.
+    # low: every nonzero x and every w is -128
+    zero = max(-128, min(127, -xoff))
+    X = np.full((T, K), zero, dtype=np.int64)
+    for g, g0 in enumerate(range(0, T, 16)):
+        rows = min(16, T - g0)
+        cols = []
+        for w in range((K + 3) // 4):
+            bits = min(4, K - 4 * w)
+            n = min(bits, (w + g) % 5)
+            cols += [4 * w + int(b) for b in rng.choice(bits, size=n, replace=False)]
+        if len(cols) % 2 == 0:
+            if cols:
+                cols.pop(int(rng.integers(len(cols))))
+            else:
+                cols = [1]
+        for k in cols:
+            sel = rng.random(rows) < 0.8
+            sel[int(rng.integers(rows))] = True
+            v = np.full(rows, -128) if low else rng.integers(-128, 128, size=rows)
+            v[v == zero] = 1 if zero != 1 else 2
+            X[g0:g0 + rows, k][sel] = v[sel]
+    W = np.full((N, K), -128, dtype=np.int64) if low else rng.integers(-128, 128, size=(N, K))
+    dp_run(name, X, W, xoff, woff, 100 / (K * 16384) if low else 40 / (math.sqrt(K) * 5000), gs=True)
+
+if which in ("all", "dp", "netlist"):
+    for K in (1, 2, 3, 5, 125):
+        dp_test(K)
+if which in ("all", "dp"):
+    # the largest sum an accumulator has to hold: 2048 * 16384
+    dp_run("dp_min_k2048", np.full((16, 2048), -128), np.full((16, 2048), -128), 0, 0, 100 / (2048 * 16384))
+if which in ("all", "dp", "gs", "netlist"):
+    dp_gs_test("dp_gs_min", 96, 43, 32, 0, 0, True)
+    dp_gs_test("dp_gs_rand", 96, 61, 32, 11, -7, False)
+    dp_gs_test("dp_gs_xo128", 40, 22, 16, 128, 9, False)
+if which == "perf":
+    test("perf", 125, 512, 64)
+
 ew_expected = []
 def qm_smaller(real):
     m, e = quantize_multiplier(real)

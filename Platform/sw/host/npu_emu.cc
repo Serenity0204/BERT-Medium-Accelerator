@@ -17,7 +17,7 @@
 namespace
 {
     int64_t g_ops[8];
-    uint64_t g_npu_cycles;   // rough busy estimate (loads at 4 B/cycle, MACs at 256/cycle)
+    uint64_t g_npu_cycles;   // rough busy estimate (loads at 4 B/cycle, MACs at 512/cycle)
 
     inline int8_t* P(uint32_t a)
     {
@@ -141,22 +141,30 @@ namespace
             kskip_index(K);
         }
         if (sk_gs && !x_from_load) { fprintf(stderr, "npu_emu: group skip without a LOAD_X\n"); abort(); }
-        // MAC cycles: per group of 16 rows, K (or with group skip the k where
-        // some row has x + x_offset != 0, at least one) plus a few cycles.
+        // MAC cycles: the array takes two k per cycle. Per group of 16 rows,
+        // ceil(K / 2); with group skip, the k where some row has x + x_offset
+        // != 0, two per cycle within each word of four k (the last word runs at
+        // least one), plus a few cycles.
         uint64_t mac = 0;
         for (int g0 = 0; g0 < T; g0 += 16)
         {
-            int n = K;
+            int n = (K + 1) / 2;
             if (sk_gs)
             {
                 n = 0;
-                for (int k = 0; k < K; ++k)
+                for (int k0 = 0; k0 < K; k0 += 4)
                 {
-                    bool any = false;
-                    for (int t = g0; t < std::min(T, g0 + 16) && !any; ++t) any = xbuf[t * K + k] + xo != 0;
-                    n += any;
+                    int bits = 0;
+                    for (int k = k0; k < std::min(K, k0 + 4); ++k)
+                    {
+                        bool any = false;
+                        for (int t = g0; t < std::min(T, g0 + 16) && !any; ++t) any = xbuf[t * K + k] + xo != 0;
+                        bits += any;
+                    }
+                    if (bits == 0 && k0 + 4 >= K) bits = 1;
+                    n += (bits + 1) / 2;
                 }
-                n = std::max(n, 1) + 4;
+                n += 4;
             }
             mac += static_cast<uint64_t>(n);
         }

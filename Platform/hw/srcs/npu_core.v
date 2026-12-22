@@ -6,7 +6,9 @@
 // with the 16 output channels c held in W buffer `sbuf`.
 //
 // The array multiplies raw INT8 values. Each DSP48 forms two products that share
-// a weight, (x_hi * 2^16 + x_lo) * w, and the two 16-bit-exact halves are
+// a weight, (x_hi * 2^16 + x_lo) * w, and runs on clk2x, so it takes two k (two
+// lanes, from the same buffer word) per clk cycle: 512 MAC per cycle. It sums
+// the two in its P register, and the two 16-bit halves of that sum are
 // accumulated in fabric. The offsets are added when a tile drains:
 //   sum (x + xo)(w + wo) = sum x w + xo * sum w + wo * sum x + K * xo * wo
 // with the row sums of x and the column sums of w accumulated alongside.
@@ -15,12 +17,14 @@
 // the loader writes it with every X load), so the products it leaves out are
 // all zero. The tile then holds sums over that set S of k, and the offset terms
 // use those sums and |S| in place of K. A group with no set bit, or whose last
-// k/4 word has none, also runs k = 4 * (k4 - 1), which adds zero.
+// k/4 word has none, also runs k = 4 * (k4 - 1), which adds zero. A cycle
+// takes up to two set bits of one word.
 // Each finished tile is copied into a shadow bank, so the array starts the next
 // tile while the previous one drains through the requantizer, two values (two
 // adjacent columns of one row) per cycle.
 module npu_core (
     input clk,
+    input clk2x,               // twice clk, edges aligned (MAC array only)
     input rst_n,
 
     input start,
@@ -165,7 +169,8 @@ module npu_core (
 
     // Group-skip scan. The prefetcher reads one bitmap word (four k) per
     // cycle for group g_idx and queues the nonempty ones; the issue side takes
-    // one set bit per cycle from cur_nib.
+    // up to two set bits per cycle from cur_nib (lane 0 the lowest, lane 1 the
+    // next).
     reg [2:0] g_idx;
     reg pf_on;
     reg [8:0] pf_w;
@@ -184,7 +189,9 @@ module npu_core (
     wire [3:0] bm_nib = (bm_l2 && bm_nib0 == 4'd0) ? 4'd1 : bm_nib0;
     wire gsq_push = bm_v2 && bm_nib != 4'd0;
     wire [1:0] cur_lsb = cur_nib[0] ? 2'd0 : cur_nib[1] ? 2'd1 : cur_nib[2] ? 2'd2 : 2'd3;
-    wire [3:0] cur_rest = cur_nib & (cur_nib - 4'd1);
+    wire [3:0] cur_rest1 = cur_nib & (cur_nib - 4'd1);       // after lane 0
+    wire [1:0] cur_lsb1 = cur_rest1[1] ? 2'd1 : cur_rest1[2] ? 2'd2 : 2'd3;
+    wire [3:0] cur_rest = cur_rest1 & (cur_rest1 - 4'd1);    // after both lanes
     wire issue_gs = run && r_gs && cur_nib != 4'd0 && !(gfirst && cap_pending);
     wire gs_last = cur_last && cur_rest == 4'd0;
     wire cur_take = (issue_gs && cur_rest == 4'd0) || cur_nib == 4'd0;
@@ -193,23 +200,35 @@ module npu_core (
 
     wire issue_n = run && !r_gs && !(k == 12'd0 && cap_pending);
     wire issue = issue_n || issue_gs;
-    wire k_last = r_gs ? gs_last : k == K - 12'd1;
+    // Without group skip k is even, lane 0 runs k and lane 1 runs k + 1; the
+    // last issue of an odd K has no lane 1.
+    reg [10:0] k_end;              // (K - 1) / 2
+    wire k_last = r_gs ? gs_last : k[11:1] == k_end;
+    wire lane1 = r_gs ? cur_rest1 != 4'd0 : !(k_last && K[0]);
     wire is_first = r_gs ? gfirst : k == 12'd0;
-    wire [11:0] cnt_now = is_first ? 12'd1 : tcnt + 12'd1;
+    wire [1:0] nk = {lane1, !lane1};   // k issued this cycle: 1 or 2
+    wire [11:0] cnt_now = (is_first ? 12'd0 : tcnt) + {10'd0, nk};
     wire pf_rd = pf_on && {1'b0, gsq_cnt} + {3'd0, bm_v1} + {3'd0, bm_v2} <= 4'd3;
 
-    // control pipeline: valid, first, last, sel[1:0], buf
-    reg c1v, c1f, c1l, c1b; reg [1:0] c1s;
-    // c2v and c4f reach every multiplier input register and accumulator
-    // clear; they are replicated (max_fanout) so no copy drives the whole array.
-    (* max_fanout = 64 *) reg c2v;
-    reg c2f, c2l, c2b; reg [1:0] c2s;
+    // control pipeline: valid, first, last, buf, and per lane a valid bit and
+    // the bank (sel). c1v/c2v are lane 0, which every issue has; c1v1/c2v1 are
+    // lane 1. Stage 2 gates the operands, stage 4 clears the row and column
+    // sums, stage 6 clears the accumulators, and the tile is complete after
+    // stage 7.
+    reg c1v, c1v1, c1f, c1l, c1b; reg [1:0] c1s, c1s1;
+    // c2v, c2v1, c4f and c6f reach many operand registers or accumulator
+    // clears; they are replicated (max_fanout) so no copy drives the whole array.
+    (* max_fanout = 64 *) reg c2v, c2v1;
+    reg c2f, c2l, c2b; reg [1:0] c2s, c2s1;
     reg c3v, c3f, c3l;
     (* max_fanout = 64 *) reg c4f;
     reg c4v, c4l;
-    reg c5v, c5l;
+    reg c5v, c5f, c5l;
+    (* max_fanout = 64 *) reg c6f;
+    reg c6v, c6l;
+    reg c7v, c7l;
     reg p_hold;
-    wire final_now = (c5v && c5l) || p_hold;
+    wire final_now = (c7v && c7l) || p_hold;
     reg drain_busy;
     wire capture = final_now && !drain_busy;
 
@@ -221,7 +240,8 @@ module npu_core (
             run <= 0;
             run_done <= 0;
             cap_pending <= 0;
-            c1v <= 0; c2v <= 0; c3v <= 0; c4v <= 0; c5v <= 0;
+            c1v <= 0; c2v <= 0; c3v <= 0; c4v <= 0; c5v <= 0; c6v <= 0; c7v <= 0;
+            c1v1 <= 0; c2v1 <= 0;
             p_hold <= 0;
             blk_ctr <= 0;
         end else begin
@@ -239,6 +259,7 @@ module npu_core (
                 run_blk <= blk_ctr;
                 if (!rec_reset) blk_ctr <= blk_ctr + 7'd1;
                 k <= 0;
+                k_end <= (K - 12'd1) >> 1;
                 xbase <= 0;
                 rem_t <= T;
                 tile_addr <= out_base;
@@ -249,10 +270,12 @@ module npu_core (
                 else pf_w <= pf_w + 9'd1;
             end
             c1v <= issue;
+            c1v1 <= issue && lane1;
             if (issue) begin
                 c1f <= is_first;
                 c1l <= k_last;
-                c1s <= r_gs ? cur_lsb : k[1:0];
+                c1s <= r_gs ? cur_lsb : {k[1], 1'b0};
+                c1s1 <= r_gs ? cur_lsb1 : {k[1], 1'b1};
                 c1b <= rbuf;
                 xr_addr <= xbase + (r_gs ? {3'b0, cur_w} : {2'b0, k[11:2]});
                 wr_addr <= r_gs ? cur_w : k[10:2];
@@ -277,19 +300,22 @@ module npu_core (
                     pend_last <= rem_t <= 8'd16;
                     if (rem_t <= 8'd16) run <= 0;
                 end else begin
-                    k <= k + 12'd1;
+                    k <= k + 12'd2;
                 end
             end
             c2v <= c1v; c2f <= c1f; c2l <= c1l; c2s <= c1s; c2b <= c1b;
+            c2v1 <= c1v1; c2s1 <= c1s1;
             c3v <= c2v; c3f <= c2f; c3l <= c2l;
             c4v <= c3v; c4f <= c3f && c3v; c4l <= c3l;
-            c5v <= c4v; c5l <= c4l && c4v;
+            c5v <= c4v; c5f <= c4f; c5l <= c4l;
+            c6v <= c5v; c6f <= c5f; c6l <= c5l;
+            c7v <= c6v; c7l <= c6l && c6v;
             if (capture) begin
                 p_hold <= 0;
                 cap_pending <= 0;
                 // The W buffer and its bias stay owned by this RUN until its last tile is captured.
                 run_done <= pend_last;
-            end else if (c5v && c5l) begin
+            end else if (c7v && c7l) begin
                 p_hold <= 1;
             end
         end
@@ -336,30 +362,43 @@ module npu_core (
     end
 
     // ---------------- operand select ----------------
-    // Idle cycles feed zero x, so every product and row sum is zero then.
-    reg signed [24:0] xa [0:7];     // x[2p+1] * 2^16 + x[2p]
-    reg signed [7:0] wb [0:15];
-    reg signed [7:0] x3 [0:15], x4 [0:15];
-    reg signed [7:0] w3 [0:15], w4 [0:15];
-    wire [127:0] x_sel = x_rd[c2s];
-    wire [127:0] w_selw = w_rd[{c2b, c2s}];
+    // Idle cycles and a missing lane feed zero x, so their products and row
+    // sums are zero.
+    reg signed [24:0] xa0 [0:7], xa1 [0:7];     // x[2p+1] * 2^16 + x[2p], per lane
+    reg signed [7:0] wb0 [0:15], wb1 [0:15];
+    reg signed [7:0] x3a [0:15], x3b [0:15], w3a [0:15], w3b [0:15];
+    reg signed [8:0] x4 [0:15], w4 [0:15];      // both lanes
+    wire [127:0] x_sel0 = x_rd[c2s];
+    wire [127:0] x_sel1 = x_rd[c2s1];
+    wire [127:0] w_sel0 = w_rd[{c2b, c2s}];
+    wire [127:0] w_sel1 = w_rd[{c2b, c2s1}];
+    // x_hi * 2^16 + x_lo: the low 16 bits are x_lo sign-extended and only the
+    // top 9 bits need an add (x_hi - borrow), not a 25-bit carry chain.
+    function [24:0] pack;
+        input [15:0] x;            // {x_hi, x_lo}
+        pack = {{x[15], x[15:8]} - {8'd0, x[7]}, {8{x[7]}}, x[7:0]};
+    endfunction
     integer ri, ci;
     always @(posedge clk) begin
-        // x_hi * 2^16 + x_lo: the low 16 bits are x_lo sign-extended and only
-        // the top 9 bits need an add (x_hi - borrow), not a 25-bit carry chain.
-        for (ri = 0; ri < 8; ri = ri + 1)
-            xa[ri] <= c2v ? {{x_sel[16*ri + 15], x_sel[16*ri + 8 +: 8]} - {8'd0, x_sel[16*ri + 7]},
-                             {8{x_sel[16*ri + 7]}}, x_sel[16*ri +: 8]} : 25'sd0;
+        for (ri = 0; ri < 8; ri = ri + 1) begin
+            xa0[ri] <= c2v ? pack(x_sel0[16*ri +: 16]) : 25'sd0;
+            xa1[ri] <= c2v1 ? pack(x_sel1[16*ri +: 16]) : 25'sd0;
+        end
         for (ci = 0; ci < 16; ci = ci + 1) begin
-            wb[ci] <= w_selw[8*ci +: 8];
-            x3[ci] <= c2v ? x_sel[8*ci +: 8] : 8'd0;
-            w3[ci] <= c2v ? w_selw[8*ci +: 8] : 8'd0;
-            x4[ci] <= x3[ci];
-            w4[ci] <= w3[ci];
+            wb0[ci] <= w_sel0[8*ci +: 8];
+            wb1[ci] <= w_sel1[8*ci +: 8];
+            x3a[ci] <= c2v ? x_sel0[8*ci +: 8] : 8'd0;
+            x3b[ci] <= c2v1 ? x_sel1[8*ci +: 8] : 8'd0;
+            w3a[ci] <= c2v ? w_sel0[8*ci +: 8] : 8'd0;
+            w3b[ci] <= c2v1 ? w_sel1[8*ci +: 8] : 8'd0;
+            x4[ci] <= x3a[ci] + x3b[ci];
+            w4[ci] <= w3a[ci] + w3b[ci];
         end
     end
 
     // ---------------- row and column sums ----------------
+    // These finish two cycles before the accumulators, then hold: the next
+    // tile's first issue waits for this tile's capture.
     reg signed [19:0] rx [0:15];
     reg signed [19:0] cw [0:15];
     integer si;
@@ -371,21 +410,42 @@ module npu_core (
     end
 
     // ---------------- MAC array ----------------
-    wire signed [32:0] m [0:127];
-    wire signed [27:0] p_out [0:255];   // index = row*16 + column
+    // ph is the half of the clk cycle: 0 in the first, 1 in the second. t
+    // toggles on clk and t1 is t one clk2x edge later, so they differ only
+    // between a clk edge and the next clk2x edge.
+    reg t = 1'b0;
+    always @(posedge clk) t <= ~t;
+    reg t1 = 1'b0;
+    // ph drives every operand mux and the DSPs' accumulate select.
+    (* max_fanout = 32 *) reg ph = 1'b0;
+    always @(posedge clk2x) begin
+        t1 <= t;
+        ph <= t != t1;
+    end
+
+    wire signed [32:0] p_dsp [0:127];
+    wire signed [26:0] p_out [0:255];   // index = row*16 + column
+    wire signed [24:0] mac_a [0:7];
+    wire signed [7:0] mac_b [0:15];
     genvar r, c;
     generate
+        for (r = 0; r < 8; r = r + 1) begin : amux
+            assign mac_a[r] = ph ? xa1[r] : xa0[r];
+        end
+        for (c = 0; c < 16; c = c + 1) begin : bmux
+            assign mac_b[c] = ph ? wb1[c] : wb0[c];
+        end
         for (r = 0; r < 8; r = r + 1) begin : row
             for (c = 0; c < 16; c = c + 1) begin : col
-                npu_mul mul (.clk(clk), .a(xa[r]), .b(wb[c]), .m(m[16*r + c]));
-                npu_acc2 acc (.clk(clk), .m(m[16*r + c]), .clr(c4f),
+                npu_mac mac (.clk2x(clk2x), .load(ph), .a(mac_a[r]), .b(mac_b[c]), .p(p_dsp[16*r + c]));
+                npu_acc2 acc (.clk(clk), .p(p_dsp[16*r + c]), .clr(c6f),
                               .lo(p_out[32*r + c]), .hi(p_out[32*r + 16 + c]));
             end
         end
     endgenerate
 
     // ---------------- capture + drain ----------------
-    reg signed [27:0] shadow [0:255];
+    reg signed [26:0] shadow [0:255];
     reg [31:0] bias_sh [0:15];
     reg signed [19:0] rx_sh [0:15];
     reg signed [19:0] cw_sh [0:15];
@@ -408,8 +468,8 @@ module npu_core (
     end
 
     // |S| * x_off * w_off per tile (|S| = K without group skip). x_off and
-    // w_off change only while the core is idle; pend_cnt is set at the last k
-    // of a tile, at least five cycles before the tile is captured.
+    // w_off change only while the core is idle; pend_cnt is set at the last
+    // issue of a tile, at least seven cycles before the tile is captured.
     reg signed [19:0] xw;
     reg signed [31:0] kxw_p, kxw_sh;
     always @(posedge clk) begin
@@ -436,7 +496,7 @@ module npu_core (
     reg [31:0] qa [1:NS];
     reg [4:0] qn [1:NS];
     reg [6:0] qb [1:NS];
-    reg signed [27:0] s0 [0:1];
+    reg signed [26:0] s0 [0:1];
     reg signed [31:0] b0 [0:1];
     reg signed [19:0] cw0 [0:1];
     reg signed [19:0] rx0;
@@ -530,7 +590,7 @@ module npu_core (
             b0[ql] <= bias_sh[{dp, ql[0]}];
             cw0[ql] <= cw_sh[{dp, ql[0]}];
             // 2: tile value + bias
-            s1[ql] <= {{4{s0[ql][27]}}, s0[ql]} + b0[ql];
+            s1[ql] <= {{5{s0[ql][26]}}, s0[ql]} + b0[ql];
             cw1[ql] <= cw0[ql];
             // 2: offset products
             s2[ql] <= s1[ql];
@@ -596,37 +656,57 @@ module npu_core (
     assign row_vc = fifo[f_rd][164:160];
 
     assign idle = !run && !cap_pending && !p_hold && !drain_busy && inflight == 0 &&
-                  !c1v && !c2v && !c3v && !c4v && !c5v && f_count == 0 && !rec_we;
+                  !c1v && !c2v && !c3v && !c4v && !c5v && !c6v && !c7v && f_count == 0 && !rec_we;
 endmodule
 
 
-// Two INT8 products that share a weight: m = (x_hi * 2^16 + x_lo) * w.
-// use_dsp forces the multiply into a DSP48 (MREG).
+// Two INT8 products that share a weight, m = (x_hi * 2^16 + x_lo) * w, summed
+// over the two lanes of a clk cycle: p loads lane 0's m on the edge aligned
+// with clk and adds lane 1's on the next, then holds it for the fabric.
+// All registers are in the DSP48 (AREG = BREG = 2, MREG, PREG).
 (* use_dsp = "yes" *)
-module npu_mul (
-    input  wire               clk,
+module npu_mac (
+    input  wire               clk2x,
+    input  wire               load,
     input  wire signed [24:0] a,
     input  wire signed [7:0]  b,
-    output reg  signed [32:0] m
+    output reg  signed [32:0] p
 );
-    always @(posedge clk) m <= a * b;
+    reg signed [24:0] a1, a2;
+    reg signed [7:0] b1, b2;
+    reg signed [32:0] m;
+    always @(posedge clk2x) begin
+        a1 <= a;
+        b1 <= b;
+        a2 <= a1;
+        b2 <= b1;
+        m <= a2 * b2;
+        p <= (load ? 33'sd0 : p) + m;
+    end
 endmodule
 
-// Splits m into its exact halves and accumulates them in fabric. x_lo * w lies
-// in [-16256, 16384], so the low 16 bits of m hold it as a signed value and
-// x_hi * w = m[32:16] + m[15].
+// Registers p on clk, splits it into the two halves' sums and accumulates them
+// in fabric. x_lo * w lies in [-16256, 16384], so lo of the two lanes lies in
+// [-32512, 32768]: the low 16 bits of p hold it as a signed value, except that
+// 32768 (both lanes -128 * -128) reads as 0x8000. A negative lo is at least
+// 0x8100, so it is negative when bit 15 and any of bits 14:8 are set. Then
+// x_hi * w = p[32:16] + 1. An accumulator covers at most 2048 k (the W buffer
+// depth), at most 2048 * 16384 = 2^25 in magnitude, so 27 bits are enough.
 (* use_dsp = "no" *)
 module npu_acc2 (
     input  wire               clk,
-    input  wire        [32:0] m,
+    input  wire        [32:0] p,
     input  wire               clr,
-    output reg  signed [27:0] lo,
-    output reg  signed [27:0] hi
+    output reg  signed [26:0] lo,
+    output reg  signed [26:0] hi
 );
-    wire signed [27:0] l = {{12{m[15]}}, m[15:0]};
-    wire signed [27:0] h = {{11{m[32]}}, m[32:16]};
+    reg [32:0] pr;
+    wire neg = pr[15] && |pr[14:8];
+    wire signed [26:0] l = {{11{neg}}, pr[15:0]};
+    wire signed [26:0] h = {{10{pr[32]}}, pr[32:16]};
     always @(posedge clk) begin
-        lo <= (clr ? 28'sd0 : lo) + l;
-        hi <= (clr ? 28'sd0 : hi) + h + {27'd0, m[15]};
+        pr <= p;
+        lo <= (clr ? 27'sd0 : lo) + l;
+        hi <= (clr ? 27'sd0 : hi) + h + {26'd0, neg};
     end
 endmodule

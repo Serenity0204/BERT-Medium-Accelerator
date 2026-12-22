@@ -159,6 +159,15 @@ module NPU (
     wire h_km = h_f7[1];
     wire h_row = h_op == OP_LX && h_f7[3];   // row-unit job; h_f7[1:0] = 0 EW, 1 LN, 2 softmax
 
+    // ---------------- MAC clock ----------------
+    wire clk2x, clk2x_locked;
+    npu_clk2x clkgen (.clk(clk), .rst_n(rst_n), .clk2x(clk2x), .locked(clk2x_locked));
+    (* ASYNC_REG = "TRUE" *) reg lock_meta, lock_ok;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) {lock_ok, lock_meta} <= 2'b00;
+        else {lock_ok, lock_meta} <= {lock_meta, clk2x_locked};
+    end
+
     // ---------------- units ----------------
     wire ld_busy, ld_err;
     wire core_running, core_idle, run_done, done_buf;
@@ -249,7 +258,7 @@ module NPU (
     );
 
     npu_core core (
-        .clk(clk), .rst_n(rst_n), .start(core_start), .sbuf(core_buf),
+        .clk(clk), .clk2x(clk2x), .rst_n(rst_n), .start(core_start), .sbuf(core_buf),
         .out_base(core_out), .vcols(core_vc),
         .K(cfg_k), .k4(cfg_k4), .T(cfg_t), .out_stride(cfg_ostride),
         .x_off(cfg_xoff), .w_off(cfg_woff), .mult(cfg_mult), .shift(cfg_shift),
@@ -334,7 +343,8 @@ module NPU (
             default: can_go = 1'b1;
         endcase
     end
-    wire dispatch = !q_empty && can_go;
+    // Nothing is dispatched until clk2x runs; commands still enter the queue.
+    wire dispatch = !q_empty && can_go && lock_ok;
 
     // ---------------- CPU request ----------------
     reg [2:0] err;
