@@ -51,3 +51,38 @@ module DistributedRAM #(
     assign spo = ram[a];
 
 endmodule
+
+// The same with its own write address (simple dual port).
+module DistributedRAM_SDP #(
+    parameter DATA_WIDTH = 1,
+    parameter ADDR_WIDTH = 8
+)(
+    input  wire                    clk,
+    input  wire                    we,
+    input  wire [ADDR_WIDTH-1:0]   waddr,
+    input  wire [DATA_WIDTH-1:0]   d,
+    input  wire [ADDR_WIDTH-1:0]   raddr,
+    output wire [DATA_WIDTH-1:0]   dpo
+);
+
+    localparam DEPTH = 1 << ADDR_WIDTH;
+
+    (* ram_style = "distributed" *)
+    reg [DATA_WIDTH-1:0] ram [0:DEPTH-1];
+
+    integer i;
+    initial begin
+        for (i = 0; i < DEPTH; i = i + 1) begin
+            ram[i] = 0;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (we) begin
+            ram[waddr] <= d;
+        end
+    end
+
+    assign dpo = ram[raddr];
+
+endmodule

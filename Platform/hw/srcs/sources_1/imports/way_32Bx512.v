@@ -30,8 +30,11 @@ module way_32Bx512(
     input [3:0]st_mask,
     input [31:0]st_data,
     input mem_wr,
+	// valid and dirty writes, registered one cycle (see dcache_pro.v)
 	input wr_vld,
 	input wr_dty,
+    input [8:0]wr_index,
+    input wr_same,       // wr_index is the set being read now
     input [3:0]mask, //
     input [17:0]tag_i,
     input [8:0]index,
@@ -51,26 +54,34 @@ module way_32Bx512(
     // wire write = cpu_wr | mem_wr;
     
     // instance struction //
-    DistributedRAM #(
+    // A write still on its way to the RAM is forwarded to the read of the same
+    // set, so vld_o and dty_o behave as if it had been written at once.
+    wire vld_ram, dty_ram;
+    assign vld_o = (wr_same & wr_vld) ? vld_i : vld_ram;
+    assign dty_o = (wr_same & wr_dty) ? dty_i : dty_ram;
+
+    DistributedRAM_SDP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) vld_arr (
-        .a(index),
-        .d(vld_i),
         .clk(clk),
         .we(wr_vld),
-        .spo(vld_o)
+        .waddr(wr_index),
+        .d(vld_i),
+        .raddr(index),
+        .dpo(vld_ram)
     );
     
-    DistributedRAM #(
+    DistributedRAM_SDP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) dty_arr (
-        .a(index),
-        .d(dty_i),
         .clk(clk),
         .we(wr_dty),
-        .spo(dty_o)
+        .waddr(wr_index),
+        .d(dty_i),
+        .raddr(index),
+        .dpo(dty_ram)
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index(index), .tag_i(tag_i), .tag_o(tag_o));

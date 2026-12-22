@@ -20,23 +20,30 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
+// LRU bit per set, written one cycle late (see dcache_pro.v): we, windex and d
+// are the registered write, same says windex is the set being read now.
 module lru_1b(
     input clk,
-    input hit,
+    input we,
+    input [8:0]windex,
+    input d,
     input [8:0]index,
+    input same,
     output lru
 );
-    wire lru_i = (lru ? 0: 1);
-    
-    DistributedRAM #(
+    wire ram_o;
+    assign lru = (same & we) ? d : ram_o;
+
+    DistributedRAM_SDP #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(9)
     ) lru_arr (
-        .a(index),
-        .d(lru_i),
         .clk(clk),
-        .we(hit),
-        .spo(lru)
+        .we(we),
+        .waddr(windex),
+        .d(d),
+        .raddr(index),
+        .dpo(ram_o)
     );
-    
+
 endmodule

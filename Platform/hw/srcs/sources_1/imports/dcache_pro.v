@@ -635,8 +635,29 @@ module dcache_pro(
         st_data <= cache_cpu_data_i;
     end
 
+    // The valid, dirty and LRU bits are also written one cycle late: their
+    // write enables came straight from the tag compare and ended on the
+    // distributed RAM write enables (90 MHz failing path). The write is
+    // registered here and forwarded to a read of the same set, so every read
+    // sees what it saw with an immediate write. No reset, as for the RAMs: a
+    // write made while rst_n is low still lands.
+    reg [8:0] pw_idx;
+    reg [1:0] pw_vld = 2'b00, pw_dty = 2'b00;
+    reg       pw_lru = 1'b0;
+    reg       pw_vld_d, pw_dty_d, pw_lru_d;
+    always @(posedge clk) begin
+        pw_idx   <= cache_idx_i;
+        pw_vld   <= wr_vld_f;
+        pw_dty   <= wr_dty_f;
+        pw_lru   <= do_lru_f;
+        pw_vld_d <= vld_i_f;
+        pw_dty_d <= dty_i_f;
+        pw_lru_d <= ~lru;
+    end
+    wire pw_same = cache_idx_i == pw_idx;
+
     // instance construction //
-    lru_1b lru_arr(clk, do_lru_f, cache_idx_i, lru);
+    lru_1b lru_arr(clk, pw_lru, pw_idx, pw_lru_d, cache_idx_i, pw_same, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
@@ -647,10 +668,12 @@ module dcache_pro(
         .st_mask(st_mask),
         .st_data(st_data),
         .mem_wr(mem_wr[0]),
-		.wr_vld(wr_vld_f[0]),
-		.wr_dty(wr_dty_f[0]),
-		.vld_i(vld_i_f),
-		.dty_i(dty_i_f),
+		.wr_vld(pw_vld[0]),
+		.wr_dty(pw_dty[0]),
+		.wr_index(pw_idx),
+		.wr_same(pw_same),
+		.vld_i(pw_vld_d),
+		.dty_i(pw_dty_d),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_i),
@@ -673,10 +696,12 @@ module dcache_pro(
         .st_mask(st_mask),
         .st_data(st_data),
         .mem_wr(mem_wr[1]),
-		.wr_vld(wr_vld_f[1]),
-		.wr_dty(wr_dty_f[1]),
-		.vld_i(vld_i_f),
-		.dty_i(dty_i_f),
+		.wr_vld(pw_vld[1]),
+		.wr_dty(pw_dty[1]),
+		.wr_index(pw_idx),
+		.wr_same(pw_same),
+		.vld_i(pw_vld_d),
+		.dty_i(pw_dty_d),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_i),

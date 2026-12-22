@@ -67,6 +67,7 @@ module Exec(
     ,input [4:0]  MEM_rd_i
     ,input        MEM_reg_wr_en_i
     ,input        MEM_en_i          // EX_MEM_Reg's enable this cycle
+    ,input        WB_wr_next_i      // MEM/WB register's reg_wr_en input
     ,input [4:0]  MEM_rd_next_i     // EX_MEM_Reg's rd input (before its clear)
     ,input        MEM_wr_next_i     // EX_MEM_Reg's reg_wr_en input, after its clear
     ,input [31:0] MEM_fwd_data_i
@@ -234,6 +235,8 @@ endfunction
 // The MEM match also includes the MEM register's reg_wr_en (its next value:
 // MEM_wr_next_i when MEM_en_i, else held), so the MEM select is one
 // registered bit and each forwarding mux is a single 6-input function.
+// The WB match includes the MEM/WB reg_wr_en the same way (that register loads
+// every cycle), which takes a LUT level off WB -> operand -> branch compare.
 // Replicated: each bit steers 32 forwarding muxes and the branch compare.
 (* max_fanout = 12 *) reg mq1, mq2, wq1, wq2;
 always @(posedge clk or negedge rst_n) begin
@@ -244,14 +247,14 @@ always @(posedge clk or negedge rst_n) begin
                         : MEM_reg_wr_en_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
         mq2 <= MEM_en_i ? MEM_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_next_i) : fwd_eq(rs2_o, MEM_rd_next_i))
                         : MEM_reg_wr_en_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
-        wq1 <= en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i);
-        wq2 <= en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i);
+        wq1 <= WB_wr_next_i && (en ? fwd_eq(rs1_i, MEM_rd_i) : fwd_eq(rs1_o, MEM_rd_i));
+        wq2 <= WB_wr_next_i && (en ? fwd_eq(rs2_i, MEM_rd_i) : fwd_eq(rs2_o, MEM_rd_i));
     end
 end
 
 ForwardUnit m_Forward(
     .MEM_match1(mq1), .MEM_match2(mq2), .MEM_reg_wr_en(1'b1),
-    .WB_match1(wq1),  .WB_match2(wq2),  .WB_reg_wr_en(WB_reg_wr_en_i),
+    .WB_match1(wq1),  .WB_match2(wq2),  .WB_reg_wr_en(1'b1),
     .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
 );
 

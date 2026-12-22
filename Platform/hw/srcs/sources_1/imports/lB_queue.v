@@ -37,7 +37,10 @@ reg [PTR_WIDTH-1:0] rd_ptr;
 reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
-wire full  = (count == DEPTH);
+// count never exceeds DEPTH (push needs ~full | pop), so for a power-of-two
+// DEPTH the top bit alone says full: a smaller cone on the pointer enables,
+// which the backend's pop arrives at late.
+wire full  = ((DEPTH & (DEPTH - 1)) == 0) ? count[CNT_WIDTH-1] : (count == DEPTH);
 wire accept = ~full | pop_i;
 wire valid  = ~empty;
 

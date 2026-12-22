@@ -94,9 +94,11 @@ wire [31:0] MEM_result;
 wire [4:0]  MEM_rd;
 
 wire ID_reads_pending_load;
+wire ID_is_mem_op;      // see m_ID_is_mem_op below
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 wire [ 4:0] pending_rd;
 wire        mem_wr_next_fwd;   // EX_MEM_Reg's reg_wr_en input after its clear (forwarding)
+wire        wb_wr_next_fwd;    // MEM/WB register's reg_wr_en input (forwarding)
 
 // A RAS-predicted jalr (see RAS.v) only needs the real EX-verified flush
 // when the prediction was actually wrong. A non-predicted jal/jalr
@@ -316,8 +318,29 @@ PipelineRegister #(.WIDTH(1)) m_ID_pred_taken (
 // already uses, without needing its own buffer slot. A miss still fully
 // serializes, since its duration is unknown. Gated on ID_pc_valid_out so a
 // bubble/invalid ID slot never reads as a false positive.
-wire ID_is_mem_op = ID_pc_valid_out & (mem_wr_en | mem_rd_en |
-    (mem_ctrl[1:0] == 2'b11) | (mem_ctrl[2:1] == 2'b11));
+// Predecoded from the frontend's instruction into its own ID-stage flop, with
+// ID's enable and clear: the same value as decoding ID_inst, but Control's
+// decode levels are no longer in front of admit_stall -> queue pop. The set is
+// Control.v's is_lsu_w (loads, stores, cbo.*, fence.i), which is exactly
+// mem_wr_en | mem_rd_en | mem_ctrl 2'b11 / fence.i.
+wire [2:0] if_f3 = inst_i[14:12];
+wire if_is_load   = inst_i[6:0] == 7'b0000011 && (if_f3[1:0] != 2'b11) && !(if_f3[2] && if_f3[1]);
+wire if_is_store  = inst_i[6:0] == 7'b0100011 && !if_f3[2] && (if_f3[1:0] != 2'b11);
+wire if_is_cbo    = inst_i[6:0] == 7'b0001111 && if_f3 == 3'b010 && inst_i[31:23] == 9'd0 &&
+                    (inst_i[22:20] == 3'd0 || inst_i[22:20] == 3'd1 ||
+                     inst_i[22:20] == 3'd2 || inst_i[22:20] == 3'd4);
+wire if_is_fencei = inst_i[6:0] == 7'b0001111 && if_f3 == 3'b001;
+
+PipelineRegister #(.WIDTH(1)) m_ID_is_mem_op (
+    .clk(clk), .rst_n(rst_n), .clear(ID_clear), .en(ID_en),
+    .data_i(inst_rdy_i & (if_is_load | if_is_store | if_is_cbo | if_is_fencei)),
+    .data_o(ID_is_mem_op)
+);
+`ifndef SYNTHESIS
+always @(posedge clk) if (rst_n && ID_is_mem_op != (ID_pc_valid_out & (mem_wr_en | mem_rd_en |
+        (mem_ctrl[1:0] == 2'b11) | (mem_ctrl[2:1] == 2'b11))))
+    $display("MEMOP_MISMATCH t=%0t inst=%h", $time, ID_inst_out);
+`endif
 
 // Whether the ID candidate has a genuine load-use hazard against a pending
 // load, checked against BOTH of the two places that load's rd can be sitting
@@ -377,6 +400,7 @@ Exec m_EX(
     .MEM_en_i         (MEM_en), .MEM_rd_next_i    (buffer_valid ? pending_rd : EX_rd_out),
     .MEM_wr_next_i    (mem_wr_next_fwd),
     .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .WB_wr_next_i     (wb_wr_next_fwd),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -740,6 +764,8 @@ wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+// Writeback.v's register input (WB_en = 1, WB_clear = 0: it loads every cycle).
+assign wb_wr_next_fwd     = wb_reg_wr_en & wb_pc_valid & wb_is_impl;
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),

@@ -200,6 +200,11 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `dcache_pro.v`: a miss write-back takes its victim way from the LRU bit registered a cycle earlier. WM is entered only from IDLE on the same set, and nothing writes that set's LRU bit in between.
 - `dcache_pro.v`: the held-miss and `fence.i` walk index is one register (`alt_r`), loaded with the next walk index when the next state is a walk state and with the next hold index otherwise, so the state flags no longer select it in front of the tag RAM address. A simulation-only check compares it with the old select. The IDLE dirty, valid and LRU write enables are the tag-equal and valid bits ANDed with terms that do not depend on the tag compare.
 - `Exec.v`, `Backend_top.v`: the registered MEM forwarding match also includes the MEM register's write enable (its next value), so each forwarding mux is one 6-input function. The flush and EX clear nets are replicated (`max_fanout`), as is MEM's address select.
+- `Exec.v`, `Backend_top.v`: the registered WB forwarding match includes the WB register's write enable in the same way.
+- `dcache_pro.v`, `way_32Bx512.v`, `lru_1b.v`: the valid, dirty and LRU bits are written one cycle later, from registers, and forwarded to a read of the same set. Every read sees what it saw with an immediate write.
+- `Backend_top.v`: the "ID holds a memory operation" flag that admission checks is decoded before the ID register, not after it. A simulation-only check compares it with the old decode every cycle.
+- `Register.v`: the register file has its own two-stage copy of the reset. The file writes on the falling edge, so the shared reset had only half a cycle to reach it.
+- `lB_queue.v`: the queue is full when the top bit of its count is set (the depth is a power of two), instead of a full compare.
 
 ### Linker script
 
@@ -211,6 +216,7 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - **Netlist simulation:** `Platform/hw/sim/netlist.sh` runs the same testbench on Vivado's synthesized netlist. It catches Verilog that simulates and synthesizes differently.
 - **Divider and ALU:** random tests against the RISC-V rules (divider, 40 000 cases with all corner operands) and against the previous ALU (2 million cases).
 - **CPU pipeline:** during development, the whole CPU (with its AXI bridges, a memory model with random latency and a UART model) runs a test program of branches, calls, loads and stores of every width, multiplies and divides. Its register-writeback trace is compared with the trace of the CPU before the timing changes, and its UART output with the same program compiled for the host. Simulation-only checks also compare the registered forwarding selects, the branch flush and the cache index against their direct forms every cycle.
+- **CPU and D-cache lockstep:** `run_cpu_eq.sh` and `run_dcache_eq.sh` run the current CPU (on random programs from `gen_cpu.py`) and the current D-cache (on random requests) next to the version of a given git revision and compare their outputs every cycle. `run_cpu_units.sh` does the same for the instruction queue and checks the predecode. `netlist_dcache.sh` repeats the D-cache check with the synthesized netlist.
 - **D-cache test:** `Platform/hw/sim/run_dcache.sh [seed]` runs random loads and stores (all byte masks), dirty evictions, `fence.i` write-back walks and invalidates against a reference memory, with random memory latency. By default it also sends a request in the same cycle the previous one completes, which is tighter than the CPU ever does. That exercises the late store write.
 - **Host emulator:** `Platform/sw/host/` runs the firmware's model code on a PC with a C++ model of the NPU.
   - It runs the 5 public cases through both the NPU path and the CPU fallback path.
