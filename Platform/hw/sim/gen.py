@@ -349,9 +349,10 @@ def dp_run(name, X, W, xoff, woff, real, gs=False):
         cmd(0x00, 0, 15)
     checks.append((oa, Z, N, name))
 
-# Two k per cycle: odd and short K, and operands at the ends of the range. Two
-# lanes of -128 * -128 make a low half of +32768 in the DSP's sum, which reads
-# as 0x8000. The multiplier keeps outputs mid-range, so an error of 65536 shows.
+# Odd and short K, and operands at the ends of the range: -128 * -128 makes the
+# largest low half of the packed product, +16384, and a negative one borrows
+# from the high half. The multiplier keeps outputs mid-range, so an error of
+# 65536 shows.
 def dp_test(K, T=20, N=32):
     lo = np.full((T, K), -128, dtype=np.int64)
     dp_run(f"dp_min_k{K}", lo, np.full((N, K), -128, dtype=np.int64), 0, 0, 100 / (K * 16384))

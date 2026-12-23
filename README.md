@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 100 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 100 MHz (WNS +0.147 ns, WHS +0.006 ns).
+All 5 public cases pass. Timing is met at 90 MHz (WNS +0.120 ns, WHS +0.008 ns) with the template's build script.
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 76 ms** (382 ms for all 5; 73 to 79 ms per sample, 7.6M cycles on average at 100 MHz) |
+| This design | **about 111 ms** (557 ms for all 5; 107 to 116 ms per sample, 10.0M cycles on average at 90 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -30,19 +30,18 @@ Cycles per inference, measured on the board with the phase profiler (`APP_DEFINE
 
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
-| FFN1 | 2.21M | Near the limit of the 32-bit AXI port: 1 MB of weights per layer, 4 bytes per cycle, is 2.10M |
-| FFN2 | 1.25M | k-skip, per-group k-skip, merged W bursts, X straight from FFN1 |
-| V projection, degenerate layers | 0.63M | 6 layers |
+| FFN1 | 4.02M | Limited by the MAC array: 125 × 512 × 2048 MACs per layer at 256 per cycle |
+| FFN2 | 1.27M | k-skip, per-group k-skip, merged W bursts, X straight from FFN1 |
+| V projection, degenerate layers | 0.82M | 6 layers |
+| QKV, real-attention layers | 0.82M | 2 layers |
 | P·V and output FC, degenerate layers | 0.54M | One row each, limited by the AXI port |
 | LN2 (ADD+LayerNorm) | 0.54M | |
-| QKV, real-attention layers | 0.53M | 2 layers |
 | LN1 (ADD+LayerNorm) | 0.53M | |
-| softmax | 0.46M | 2 layers × 8 heads × 125 rows |
-| context and output FC, real-attention layers | 0.34M | |
+| context and output FC, real-attention layers | 0.45M | |
+| softmax | 0.45M | 2 layers × 8 heads × 125 rows |
 | attention scores | 0.20M | |
 | Prepare tables and other per-layer work | 0.11M | |
-| Embedding (`BertEmbedInt8`) | 0.13M | |
-| Remaining builtins (pooler, classifier, mask) | 0.16M | |
+| Embedding and remaining builtins (pooler, classifier, mask) | 0.27M | From the total of a normal run |
 
 The profiler build prints over the UART inside the inference, so the total it reports is much higher than a normal run's. The printing is not part of the phases above.
 
@@ -53,15 +52,15 @@ DDR runs on the memory controller's own clock, so a DDR access takes more CPU cy
 **This submission uses a custom model and a custom memory layout.**
 
 - Model: `Platform/sw/models/bert_npu.tflite`.
-- Converted C header: `Platform/sw/models/bert_npu.h`.
-- Both are produced from the original `bert_medium_int8.tflite` by `analysis/rewrite_bert_graph.sh`:
+- It is produced from the original `bert_medium_int8.tflite` by `analysis/rewrite_bert_graph.sh`:
 
   ```bash
   bash analysis/rewrite_bert_graph.sh Platform/sw/models/bert_medium_int8.tflite \
-      Platform/sw/models/bert_npu.tflite --header Platform/sw/models/bert_npu.h
+      Platform/sw/models/bert_npu.tflite
   ```
 
-- The build converts the `.tflite` itself (`Platform/sw/Makefile`), so `bert_npu.h` is provided only for the submission rule.
+- The build converts the `.tflite` into a C array itself (`Platform/sw/Makefile`), so no converted `.h` file is committed.
+- `Platform/sw/project.mk` selects the model. It is tracked in git (the template's `.gitignore` skips it).
 
 ### Graph changes
 
@@ -107,12 +106,12 @@ These tables are built once, in each operator's Prepare. None of them depends on
 The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR through the existing AXI master, with no change to the AXI interface or the memory map.
 
 - The CPU queues commands with CUSTOM-0 (funct3 = 4) into a 16-entry queue, so it only stalls on WAIT.
-- The NPU uses the CPU clock. Only the MAC array's DSP48s run at twice that clock, from an MMCM inside the NPU (`npu_clk2x.v`), with edges aligned to the CPU clock.
+- The NPU uses the CPU clock; it has no clock domain of its own.
 
 | Unit | File | Role |
 |---|---|---|
 | Loader | `npu_loader.v` | Burst DMA from DDR into the X and W buffers, with an optional bias row, k-mask gather, merged bursts for contiguous W rows, and the per-group skip bits of each X load |
-| Core | `npu_core.v` | 16 × 16 INT8 MAC array at 2x clock (512 MAC/cycle) with TFLM-exact requantization |
+| Core | `npu_core.v` | 16 × 16 INT8 MAC array (256 MAC/cycle) with TFLM-exact requantization |
 | X, W buffers | `npu_ram.v` | Block RAM with byte write enables |
 | K-mask | `npu_kmask.v` | Records which FFN1 outputs are non-zero, for the FFN2 k-skip |
 | Writer | `npu_writer.v` | Writes INT8 output rows of any length and alignment back to DDR |
@@ -123,8 +122,7 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 
 | Optimization | What it does |
 |---|---|
-| DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 16 array uses 184 of the 240 DSPs. |
-| Double-pumped array | The DSPs run at twice the NPU clock and take two k per cycle. Each sums the two products in its P register, which the fabric accumulators read once per NPU cycle. |
+| DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 16 array needs 128 DSPs instead of 256. The whole NPU uses 214 of the 240 DSPs. |
 | Double-buffered W | The loader fills one W buffer while the array reads the other. |
 | Exact FFN2 k-skip | An FFN1 output channel that is at the zero point for every token (clamped by the fused activation) adds nothing to FFN2. The k-mask records these channels while FFN1 runs, for each input. FFN2 then drops those columns of X and fetches only the kept rows of the k-major W2. The result is exact for any input. |
 | Per-group k-skip (FFN2) | While X loads, the loader marks for each group of 16 tokens which k have a nonzero x + x_offset in some token of the group. FFN2's RUN then runs each group only over its marked k. The offset correction uses the number of k actually run, so the result stays exact. About half of FFN2's MACs are skipped. |
@@ -144,9 +142,9 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
 | LayerNorm in fewer passes | The MUL of offset = beta − mean × gain and of out = x × gain + offset runs in a multiplier in front of the EW unit, so each takes one pass instead of two. The squared-difference pass handles the two halves of a row at the same time. In simulation, a row takes about 550 cycles instead of 800. |
 
-### NPU pipeline changes for 70 to 100 MHz
+### NPU pipeline changes for a higher clock
 
-Each change shortens a path that was too long. None changes a result.
+Each change shortens a path that was too long. None changes a result. Timing is closed with RTL changes only; the build script and the constraints are the template's.
 
 - `npu_core.v`: the k-mask update (`rec_we`, `rec_blk`, `rec_col`) is registered one stage after the requantize clamp. The mask is only read by a later job.
 - `npu_loader.v`, read requests: the burst length, address and last-burst flag (four adders deep) are registered and used one cycle later. The next copy is computed while the current request waits for its handshake, so requests are not issued less often. In gather mode, dropped rows are skipped during that wait as well.
@@ -166,10 +164,10 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_core.v`: the multiplier-input valid and accumulator clear are replicated (`max_fanout`); each drove the whole 16×16 array.
 - `npu_ew.v`: the output zero point and clamp bounds are read from the slot table one stage early (like the rounding parameters), so the last stage no longer starts with a table lookup.
 - `npu_row.v`, LayerNorm: each binary-search step for the mean and variance index takes two cycles (the threshold is registered, then compared). This adds 16 cycles per row, about 0.3% of an inference.
-- `npu_core.v`: the MAC operands are registered at 2x clock after the lane mux, one register set per array row and column, instead of in a second DSP input stage. The latency is the same.
+- `npu_core.v`: the buffer-select mux ends in one operand register set per array row and column, and each DSP uses its input, multiplier and output registers. So no logic sits between a register and a DSP, and the accumulators read a DSP register. The select signals are replicated (`max_fanout`).
 - `npu_core.v`: the drain pipeline has 11 stages. The zero-point add and the clamp are separate stages, and the clamp's two compares run in parallel.
 - `npu_loader.v`, read requests: the gather walk decides from registers only. The k-mask bits from the current row on are held in a shift register with the next mask word read ahead, and a down counter gives the remaining rows.
-- `npu_core.v`: the group-skip scan reads two bitmap words (8 k) per cycle, so that it keeps ahead of an array that takes two k per cycle.
+- `npu_core.v`: the group-skip scan reads two bitmap words (8 k) per cycle, so it keeps ahead of the array when few k are set.
 - `npu_core.v`: every X and W buffer bank has its own copy of the read address register. One register driving block RAMs all over the chip was a critical path made of routing alone. The GEMM offsets are registered once more before their product.
 - `npu_row.v`: the softmax's second read port and the LayerNorm's second half-row share one address adder, with the choice in its operands.
 - `NPU.v`: the command queue is distributed RAM instead of 16 entries of flip-flops, and the row unit's table write port is registered. Tables are only read by jobs that start later.
@@ -177,8 +175,6 @@ Each change shortens a path that was too long. None changes a result.
 - `npu_row.v`, softmax: the row sum's leading-zero count and the output rounding mask are registered before they are used.
 - `npu_loader.v`: the data lane select no longer waits for the row-length test, which only gates the write.
 - `npu_ew.v`: the multipliers' parameters are read from the slot table one stage early, like the rounding parameters.
-- `npu_core.v`: each DSP of the array has its own register for the accumulate select, placed beside it. The select has only half an NPU cycle to reach the DSP.
-- `build_SoC.tcl`: placement uses the `ExtraNetDelay_high` directive. With the same sources, the strategy's default placement and `ExtraTimingOpt` missed 100 MHz by 0.03 to 0.07 ns.
 
 ## Software
 
@@ -194,7 +190,7 @@ The NPU has no hardware cache coherence.
 - After a job, it invalidates the output lines (`cbo.inval`).
 - Inside the fused encoder layers, the full write-back runs only before the first layer. Later layers read and write only NPU-written buffers, so they clean just the one CPU-written softmax row of a degenerate layer (`cbo.clean` per line). A `fence.i` costs about 3000 cycles and also empties the I-cache.
 
-### CPU changes for 65 to 100 MHz
+### CPU changes for a higher clock
 
 The CPU's critical paths ran from the branch and D-cache decisions into the frontend's enables and into the D-cache RAMs. These changes in `Platform/hw/srcs/sources_1/imports/` fix this:
 
@@ -231,9 +227,13 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `icache_plus.v`, `I_bus.v`, `Fetch_ctrl.v`: the I-cache's tag compare is the last input of the PC and fetch enables. The valid bits are read with the request's index, without the state mux in front.
 - `dcache_pro.v`: the next-state flags and the data-valid flag are built from two tag results (any match, a match on a dirty way), with everything else collected first.
 
-### Linker script
+### Build settings
 
-`Platform/sw/runtime/linker.ld` now places `.sdata`, `.srodata` and `.sbss` inside the normal sections. Before this fix, `.sbss` was placed after `__bss_end`, so crt0 never zeroed small globals.
+`Platform/sw/project.mk` adds `-msmall-data-limit=0`. The platform's linker script does not place `.sbss` between `__bss_start` and `__bss_end`, so crt0 would not zero small globals. With this flag the compiler puts them in `.bss`.
+
+### Platform files
+
+The platform's own files are the course template's versions, byte for byte: `build_SoC.tcl`, the constraints, the block design and its IP settings, the AXI bridges, the cycle counter (`CSR.v`), the makefiles, the uploader, the menu, the inference runner and the linker script. Only `PLATFORM_CLOCK_HZ` differs in `platform_config.h`.
 
 ## Verification
 

@@ -36,5 +36,5 @@ proc handle_client {sock addr port} {
     fileevent $sock readable [list read_and_execute $sock]
 }
 
-socket -server handle_client -myaddr 127.0.0.1 3122
+socket -server handle_client 3122
 vwait forever

@@ -18,7 +18,7 @@
 namespace
 {
     int64_t g_ops[8];
-    uint64_t g_npu_cycles;   // rough busy estimate (loads at 4 B/cycle, MACs at 512/cycle)
+    uint64_t g_npu_cycles;   // rough busy estimate (loads at 4 B/cycle, MACs at 256/cycle)
 
     inline int8_t* P(uint32_t a)
     {
@@ -230,14 +230,14 @@ namespace
         const bool full = sk_full && sk_apply;
         // The k each group runs over: all of them, or with group skip the ones
         // whose bitmap bit is set, plus 4 * (k4 - 1) if the last word has none.
-        // MAC cycles: two k per cycle within a word of four; the group-skip scan
-        // reads eight k per cycle; the drain takes eight cycles per row.
+        // MAC cycles: one k per cycle; the group-skip scan reads eight k per
+        // cycle; the drain takes eight cycles per row.
         std::vector<int> ks[8];
         uint64_t mac = 0;
         for (int g0 = 0; g0 < T; g0 += 16)
         {
             std::vector<int>& S = ks[g0 >> 4];
-            int n = (K + 1) / 2;
+            int n = K;
             if (skip_groups)
             {
                 n = 0;
@@ -247,7 +247,7 @@ namespace
                     for (int k = k0; k < std::min(K, k0 + 4); ++k)
                         if (gsbm[g0 >> 4][k]) { S.push_back(k); ++bits; }
                     if (bits == 0 && k0 + 4 >= K) { S.push_back(k0); bits = 1; }
-                    n += (bits + 1) / 2;
+                    n += bits;
                 }
                 n = std::max(n, (K + 7) / 8) + 4;
             }

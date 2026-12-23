@@ -5,15 +5,13 @@
 #include "menu.h"
 #include "platform_config.h"
 
-void perf_print_cycles(uint64_t cycles, int width) {
-  char digits[21];
-  char* first = digits + sizeof(digits);
-  *--first = '\0';
-  do {
-    *--first = static_cast<char>('0' + cycles % 10);
-    cycles /= 10;
-  } while (cycles != 0);
-  printf("%*s", width, first);
+void perf_print_cycles(uint64_t cycles) {
+  if (cycles > 4294967295ULL) {
+    printf("%u%09u", (uint32_t)(cycles / 1000000000ULL),
+           (uint32_t)(cycles % 1000000000ULL));
+  } else {
+    printf("%u", (uint32_t)cycles);
+  }
 }
 
 void perf_print_now(void) {

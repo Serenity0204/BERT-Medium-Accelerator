@@ -26,7 +26,6 @@ SECTIONS
         . = ALIGN(4);
         _srodata = .;
         *(.rodata .rodata.*)
-        *(.srodata .srodata.*)
         _erodata = .;
     } > DDR3_RAM
 
@@ -34,7 +33,6 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
-        *(.sdata .sdata.*)
         _edata = .;
     } > DDR3_RAM
 
@@ -42,8 +40,6 @@ SECTIONS
         . = ALIGN(4);
         _bss_start = .;
         __bss_start = .;
-        /* small-data zero-init variables too, so that crt0 clears them */
-        *(.sbss .sbss.*)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);

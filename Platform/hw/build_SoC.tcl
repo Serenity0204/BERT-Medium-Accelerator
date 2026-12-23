@@ -88,12 +88,6 @@ add_files -norecurse [make_wrapper -files [get_files MMIO.bd] -top]
 
 set_property top SoC [current_fileset]
 update_compile_order -fileset sources_1
-# The worst paths are mostly routing delay, so implementation runs with the
-# Explore directives and a physical optimization pass after routing. The
-# default strategy does not reliably meet timing.
-# ExtraNetDelay_high placement is the one that meets 100 MHz.
-set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
-set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE ExtraNetDelay_high [get_runs impl_1]
 launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 

@@ -6,8 +6,6 @@ import threading
 import subprocess
 import tempfile
 import socket
-from datetime import datetime
-from pathlib import Path
 import serial.tools.list_ports
 
 DDR_BASE = 0x60000000
@@ -71,7 +69,7 @@ def start_vivado_server():
         fileevent $sock readable [list read_and_execute $sock]
     }}
 
-    socket -server handle_client -myaddr 127.0.0.1 {SERVER_PORT}
+    socket -server handle_client {SERVER_PORT}
     puts "SERVER_READY"
     vwait forever
     """
@@ -192,14 +190,6 @@ def do_upload(bin_path):
         except OSError:
             pass
 
-def read_uart(ser, log):
-    data = ser.read(ser.in_waiting)
-    log.write(data)
-    text = data.decode("utf-8", "replace")
-    print(text, end="", flush=True)
-    return text
-
-
 def main():
     if len(sys.argv) < 2:
         sys.exit(1)
@@ -212,18 +202,15 @@ def main():
 
     start_vivado_server()
 
-    log_dir = Path(__file__).resolve().parents[2] / "analysis" / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / datetime.now().strftime("%Y%m%d-%H%M%S-%f.log")
-
-    with serial.Serial(port, 115200, timeout=0.1) as ser, log_path.open("xb", buffering=0) as log:
+    with serial.Serial(port, 115200, timeout=0.1) as ser:
         print(f">> Listening on {port} ...")
-        print(f">> UART log: {log_path}")
         captured = ""
 
         while True:
             if ser.in_waiting:
-                captured += read_uart(ser, log)
+                text = ser.read(ser.in_waiting).decode("utf-8", "replace")
+                print(text, end="", flush=True)
+                captured += text
                 if "SYNC" in captured:
                     break
             time.sleep(0.01)
@@ -240,7 +227,8 @@ def main():
         try:
             while not stop_event.is_set():
                 if ser.in_waiting:
-                    read_uart(ser, log)
+                    sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
+                    sys.stdout.flush()
                 time.sleep(0.01)
         except KeyboardInterrupt:
             subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)

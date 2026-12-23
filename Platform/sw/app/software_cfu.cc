@@ -16,8 +16,6 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1,
       }
       *reinterpret_cast<volatile uint32_t*>(rs1) = (uint32_t)rs2;
       return 0;
-    case 4:
-      return 1;
     default:
       return 0;
   }

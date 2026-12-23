@@ -7,6 +7,10 @@ MODEL_PROFILE := bert_stream_fe
 # Common bring-up knobs.
 TENSOR_ARENA_SIZE := 8000000
 
+# No small-data sections: the linker script does not place .sbss inside the range
+# that crt0 clears, so zero-initialized variables there would start out undefined.
+override ARCH_FLAGS := -march=rv32im -mabi=ilp32 -mcmodel=medany -msmall-data-limit=0
+
 # Embedded toolchain prefix.
 TARGET_PREFIX := riscv64-unknown-elf
 

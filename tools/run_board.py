@@ -3,12 +3,39 @@
 
 Usage: run_board.py <main.bin> [--key t (one key per menu prompt, e.g. ln)] [--until "Total for"] [--timeout 3600] [--log path]
 """
-import argparse, sys, time
+import argparse, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Platform" / "sw"))
 import serial  # noqa: E402
 import upload  # noqa: E402
+
+
+def start_local_server():
+    """The platform's JTAG server (hw/jtag_server.tcl), but listening on localhost only."""
+    def up():
+        try:
+            socket.create_connection(("localhost", upload.SERVER_PORT), timeout=0.5).close()
+            return True
+        except OSError:
+            return False
+
+    if up():
+        return
+    tcl = (Path(upload.__file__).resolve().parents[1] / "hw" / "jtag_server.tcl").read_text()
+    if "-myaddr" not in tcl:
+        assert "socket -server handle_client " in tcl
+        tcl = tcl.replace("socket -server handle_client ", "socket -server handle_client -myaddr 127.0.0.1 ")
+    with tempfile.NamedTemporaryFile("w", suffix="_jtag.tcl", delete=False) as f:
+        f.write(tcl)
+    subprocess.Popen(["vivado", "-mode", "tcl", "-source", f.name, "-notrace", "-nolog", "-nojournal"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    t0 = time.time()
+    while not up():
+        if time.time() - t0 > 90:
+            sys.exit("JTAG server did not start")
+        time.sleep(0.5)
 
 
 def main():
@@ -23,7 +50,7 @@ def main():
     port = upload.find_port()
     if not port:
         sys.exit("no serial port")
-    upload.start_vivado_server()
+    start_local_server()
     log = open(a.log, "wb") if a.log else None
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         buf = ""

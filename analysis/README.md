@@ -6,13 +6,7 @@ Set up the Python environment from the repository root.
 bash analysis/setup_env.sh
 ```
 
-Run the firmware from the repository root. Select `t` and wait for the inference summary. Use Ctrl+C to leave the UART terminal.
-
-```bash
-make -C Platform run
-```
-
-The uploader mirrors the FPGA's UART output to a timestamped file in `analysis/logs/` while showing it in the terminal. After inference, run the plotter.
+The plotter reads a UART log that contains the per-operator cycle table. The platform's inference runner does not print that table, so it works only with logs in `analysis/logs/` from firmware built with an operator profiler. To capture the UART output of the current firmware, use `tools/run_board.py <main.bin> --log <file>`.
 
 ```bash
 analysis/.venv/bin/python analysis/plot_op_cycles.py
@@ -35,6 +29,6 @@ From the repository root, regenerate the fully fused model. The rewriter finds f
 analysis/rewrite_bert_graph.sh Platform/sw/models/bert_medium_int8.tflite Platform/sw/models/bert_all_fusions.tflite
 ```
 
-Pass `--header PATH.h` to export the converted header required for submission.
+Pass `--header PATH.h` to also export the model as a C header. The firmware build does not need it.
 
 See the matching and rewrite steps in [Graph rewriter implementation](graph_rewrite.md).
