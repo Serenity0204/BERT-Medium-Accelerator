@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 100 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 100 MHz (WNS +0.025 ns, WHS +0.005 ns) with the template's build script.
+All 5 public cases pass. Timing is met at 90 MHz (WNS +0.309 ns, WHS +0.009 ns) with the template's build script. The whole SoC uses 52,578 LUTs (83%), 238 DSPs (99%) and 132 block RAMs (98%).
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 100 ms** (498 ms for all 5; 97 to 105 ms per sample, 10.0M cycles on average at 100 MHz) |
+| This design | **about 86 ms** (432 ms for all 5; 83 to 90 ms per sample, 7.8M cycles on average at 90 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -30,18 +30,19 @@ Cycles per inference, measured on the board at 90 MHz with the phase profiler (`
 
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
-| FFN1 | 4.02M | Limited by the MAC array: 125 × 512 × 2048 MACs per layer at 256 per cycle |
-| FFN2 | 1.27M | k-skip, per-group k-skip, merged W bursts, X straight from FFN1 |
-| V projection, degenerate layers | 0.82M | 6 layers |
-| QKV, real-attention layers | 0.82M | 2 layers |
+| FFN1 | 2.83M | Limited by the MAC array: 125 × 512 × 2048 MACs per layer at 384 per cycle |
+| FFN2 | 0.88M | k-skip, per-group k-skip, merged W bursts, X straight from FFN1 |
+| QKV, real-attention layers | 0.65M | 2 layers |
+| V projection, degenerate layers | 0.62M | 6 layers |
 | P·V and output FC, degenerate layers | 0.54M | One row each, limited by the AXI port |
-| LN2 (ADD+LayerNorm) | 0.54M | |
-| LN1 (ADD+LayerNorm) | 0.53M | |
-| context and output FC, real-attention layers | 0.45M | |
+| LN1 (ADD+LayerNorm) | 0.48M | Limited by the DDR reads and writes of the rows |
+| LN2 (ADD+LayerNorm) | 0.48M | |
 | softmax | 0.45M | 2 layers × 8 heads × 125 rows |
-| attention scores | 0.20M | |
-| Prepare tables and other per-layer work | 0.11M | |
-| Embedding and remaining builtins (pooler, classifier, mask) | 0.27M | From the total of a normal run |
+| context and output FC, real-attention layers | 0.38M | |
+| attention scores | 0.19M | |
+| Embedding (GATHER, ADD, LayerNorm) | 0.12M | |
+| Other per-layer work | 0.01M | |
+| Remaining builtins (pooler, classifier, mask) | 0.16M | From the total of a normal run |
 
 The profiler build prints over the UART inside the inference, so the total it reports is much higher than a normal run's. The printing is not part of the phases above.
 
@@ -78,11 +79,11 @@ The fused kernels are in `Platform/sw/project/bert_fusions.cc`. Each step uses t
 
 - **FFN2 weights (W2) are stored k-major.** In the `.tflite`, each layer's [512][2048] W2 tensor is stored transposed, as [2048][512]. This lets the NPU skip a whole input channel by not reading its weight row (see k-skip below). The `f2_kmajor` option on `BertLayerInt8` records the layout.
 - **The hidden neurons of each FFN are reordered.** The rows of W1, the entries of its bias and the rows of the k-major W2 move together, by one fixed permutation per layer (`analysis/ffn_order.txt`). FFN2 sums over the neurons in exact INT32 arithmetic, so the outputs are the same for every input. The original model stores one scale per W1 row, but TFLM applies the first one to all rows, so neuron 0 keeps its place and the other scales move with their rows. The order puts neurons that are active together next to each other, so the rows the k-skip keeps form fewer and longer bursts. It was computed offline from the neurons that are active on the 5 public cases and on 24 random inputs. It is a constant of the model and does not depend on the input at run time.
-- **At run time, W2 is re-laid out per 16-column block.** Prepare copies each layer's k-major W2 into a static buffer as [32][2048][16] (`g_w2_blocked` in `bert_fusions.cc`, 1 MB per layer, 8 MB in all). One block's rows are then contiguous 16-byte rows, so the NPU reads a run of kept rows in one burst instead of one burst per row.
-- **The V projection's output is stored per 16-column block too**, as [32][T][16] (T tokens). P·V reads V as a k-major operand, so its rows of one block are contiguous and load in merged bursts.
+- **At run time, W2 is re-laid out per 24-column block** (24 is the number of columns of the MAC array). Prepare copies each layer's k-major W2 into a static buffer as [22][2048][24] (`g_w2_blocked` in `bert_fusions.cc`, 1.03 MB per layer, 8.3 MB in all). The last block holds 8 columns and is padded with zeros. One block's rows are then contiguous 24-byte rows, so the NPU reads a run of kept rows in one burst instead of one burst per row.
+- **The V projection's output is stored per 24-column block too**, as [22][T][24] (T tokens), or as three blocks per 64-column head in the layers with real attention. It goes to a static buffer (`g_v_blocked`, 72 KB) instead of the V tensor, because the padded blocks are larger. P·V reads V as a k-major operand, so its rows of one block are contiguous and load in merged bursts.
 - All other tensors keep the normal TFLM layout in DDR. The NPU reads X rows (tokens) and W rows (output channels) directly from there.
 - **FFN1's output normally never reaches DDR.** The array writes it straight into the NPU's X buffer, where FFN2 reads it.
-- The NPU's X buffer holds up to 128 tokens of up to 2048 bytes (4 banks × 4096 words). A second, small X buffer (64 KB, 128 tokens of up to 512 bytes) holds LayerNorm 1's output for FFN1. Each W buffer holds 16 output channels (K ≤ 2048) plus 16 INT32 biases, and the two W buffers are double-buffered.
+- The NPU's X buffer holds up to 128 tokens of up to 2048 bytes (4 banks × 4096 words). A second, small X buffer (64 KB, 128 tokens of up to 512 bytes) holds LayerNorm 1's output for FFN1. Each W buffer holds 24 output channels (K ≤ 2048) plus 24 INT32 biases, and the two W buffers are double-buffered.
 - Row-unit jobs (ADD, LayerNorm, softmax) take rows of up to 512 bytes. ADD and LayerNorm rows are 4-byte aligned; softmax rows (125 bytes) may be unaligned.
 - An NPU copy uses a constant 64 × 64 INT8 identity (4 KB, `.rodata`).
 
@@ -93,7 +94,7 @@ These tables are built once, in each operator's Prepare. None of them depends on
 - **LayerNorm:**
   - mean thresholds and variance thresholds (for each INT8 result, the smallest sum that produces it), plus a table of inverse square roots;
   - 16-byte aligned copies of gamma and beta;
-  - shortened (24-bit) multiplier constants for the two-MUL-in-front path of the row unit (see "LayerNorm in fewer passes"). Prepare proves them: TFLite's rounding and the hardware's are both monotonic, so it finds, for every output value, the first operand that reaches it and checks that the hardware switches at the same operand. A LayerNorm whose constants cannot be proven uses the plain pass sequence. All 17 LayerNorms of this model are proven.
+  - the constants of the LayerNorm's fixed-function units (`npu_ew.v`): a 24-bit multiplier and a rounding constant for each of the three MULs, two 25-bit multipliers and a constant for the SUB, the ADD and the residual ADD, and a table for the squared difference. Prepare proves every set equal to TFLite's arithmetic over the whole operand range. Both sides are monotonic, so it finds, for every output value, the operands where the reference first reaches it (for the ADDs and SUBs over all 65,536 operand pairs) and picks a constant that makes the hardware switch at exactly the same operands. The squared-difference table is checked entry by entry. A LayerNorm whose constants cannot be proven runs on the CPU. All 17 LayerNorms of this model are proven.
 - **Softmax:**
   - per mask value, a table that folds the score rescale and the mask ADD (`pre[class][score]`);
   - the `exp` and accumulation tables of `reference_ops::Softmax`;
@@ -112,36 +113,36 @@ The NPU (`Platform/hw/srcs/NPU.v`) sits on the CFU port. It reads and writes DDR
 | Unit | File | Role |
 |---|---|---|
 | Loader | `npu_loader.v` | Burst DMA from DDR into the X and W buffers, with an optional bias row, k-mask gather, merged bursts for contiguous W rows, and the per-group skip bits of each X load |
-| Core | `npu_core.v` | 16 × 16 INT8 MAC array (256 MAC/cycle) with TFLM-exact requantization |
+| Core | `npu_core.v` | 16 × 24 INT8 MAC array (16 tokens × 24 output channels, 384 MAC/cycle) with TFLM-exact requantization. The number of columns is the parameter `COLS` (16, 20 or 24) in `NPU.v` and `kNpuCols` in `npu_gemm.h` |
 | X, W buffers | `npu_ram.v` | Block RAM with byte write enables |
 | K-mask | `npu_kmask.v` | Records which FFN1 outputs are non-zero, for the FFN2 k-skip |
 | Writer | `npu_writer.v` | Writes INT8 output rows of any length and alignment back to DDR |
-| EW unit | `npu_ew.v` | 4-lane elementwise MUL / ADD / SUB / squared-difference with TFLM rounding; next to it, a 4-lane multiplier in front of the EW input and 4 more squared-difference lanes, for LayerNorm (`npu_mq`) |
+| Elementwise units | `npu_ew.v` | Four small fixed-function units for ADD and LayerNorm: M (three MULs), A (SUB, ADD), L (the residual ADD, while the row loads) and Q (squared differences, 8 lanes) |
 | Row unit | `npu_row.v` | Whole-row jobs: ADD, LayerNorm, ADD+LayerNorm and softmax |
 
 ### Optimizations
 
 | Optimization | What it does |
 |---|---|
-| DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 16 array needs 128 DSPs instead of 256. The whole NPU uses 214 of the 240 DSPs. |
+| DSP packing | Two tokens share each DSP48 multiplier (two INT8 products per DSP), so the 16 × 24 array needs 192 DSPs instead of 384. The whole NPU uses 234 of the 240 DSPs. |
 | Double-buffered W | The loader fills one W buffer while the array reads the other. |
 | Exact FFN2 k-skip | An FFN1 output channel that is at the zero point for every token (clamped by the fused activation) adds nothing to FFN2. The k-mask records these channels while FFN1 runs, for each input. FFN2 then drops those columns of X and fetches only the kept rows of the k-major W2. The result is exact for any input. |
 | Per-group k-skip (FFN2) | While X loads, the loader marks for each group of 16 tokens which k have a nonzero x + x_offset in some token of the group. FFN2's RUN then runs each group only over its marked k. The offset correction uses the number of k actually run, so the result stays exact. About half of FFN2's MACs are skipped. |
-| Merged W bursts | A k-major W block stored with 16-byte rows (the per-block W2 copy) is fetched in bursts of up to 64 rows. With k-skip, a single dropped row between kept rows is fetched and discarded, and longer gaps start a new burst. The board's AXI path costs about 5 cycles per burst plus 1 per beat, so this roughly halves FFN2's W load time. |
+| Merged W bursts | A k-major W block stored with 24-byte rows (the per-block W2 copy) is fetched in bursts of up to 256 beats. With k-skip, a dropped row ends the burst. A run of rows that crosses a 4 KB boundary is sent as two bursts. The board's AXI path costs about 5 cycles per burst plus 1 per beat, so this roughly halves FFN2's W load time. |
 | FFN1 → X buffer | FFN1 reads LayerNorm 1's rows from the small X buffer, and its requantized output goes into the big X buffer together with FFN2's per-group skip bits. This saves the DDR write of FFN1's output and the X load of FFN2. FFN2's kept W2 rows are stored at their own k. A row that was not fetched only ever meets x + x_offset = 0, so the result stays exact. |
-| Blocked V | The V projection writes its output per 16-column block, so P·V loads it in merged bursts instead of one burst per row. |
-| ADD+LayerNorm fusion | The residual ADD runs inside the LayerNorm job. The sum stays in the row buffer and is never written to DDR. |
+| Blocked V | The V projection writes its output per 24-column block, so P·V loads it in merged bursts instead of one burst per row. |
+| ADD+LayerNorm fusion | The residual ADD is computed while the second operand's row arrives from DDR, in place in the row buffer. It takes no pass of its own, and the sum is never written to DDR. |
 | LayerNorm reuse | When a row has the same variance (and mean) as the previous row, the gain (and offset) step is skipped. |
 | Monotone softmax | When the `pre` tables are monotone, the row maximum is collected while the row loads, so the separate max pass is not needed. The output row is written back while the next row is computed. |
 | Embedding gather | The embedding's token rows are read through an offset table (one entry per token), so GATHER, ADD and LayerNorm become one NPU job. |
 | Degenerate attention | In layers whose softmax is constant, only the V projection, one P·V row and one output-FC row are computed, then copied to all 125 tokens. |
-| Two-wide drain | The array's results are requantized two columns per cycle, so the drain of one 16 × 16 tile overlaps less with the next tile's MACs. |
+| Two-wide drain | The array's results are requantized two columns per cycle, so the drain of one 16 × 24 tile overlaps less with the next tile's MACs. |
 | LayerNorm → X forwarding | A LayerNorm job can write its output rows straight into the X buffer as well as to DDR, so the next GEMM (QKV or FFN1) does not reload them. |
 | Two-wide softmax | The exp and accumulate passes handle two columns per cycle. Their tables are in block RAM with two read ports. |
 | Writer queue | The writer takes the next row while it is still sending the current one (2-entry queue), so row-unit jobs do not stall on DDR writes. |
-| LayerNorm pass overlap | A LayerNorm pass whose result goes back into the row buffer starts while the previous pass is still draining the EW pipeline. |
+| LayerNorm pass overlap | A LayerNorm pass starts while the previous pass is still draining its pipeline. The front end of the next row (mean, squared differences, variance) runs while the current row's passes run. |
 | LayerNorm offset cache | The row unit keeps the last 16 offset rows (beta − mean × gain) with their (mean, inverse std) key. A row with a cached key copies the offset instead of computing it (two passes). |
-| LayerNorm in fewer passes | The MUL of offset = beta − mean × gain and of out = x × gain + offset runs in a multiplier in front of the EW unit, so each takes one pass instead of two. The squared-difference pass handles the two halves of a row at the same time. In simulation, a row takes about 550 cycles instead of 800. |
+| LayerNorm in fewer passes | Each quantized step of TFLite's LayerNorm (two or three rounding multiplies) is one multiply-add with proven constants, so the gain, the offset and the output each take one pass. The squared differences come from a table, two words per cycle. In simulation, a row takes about 350 cycles. |
 
 ### NPU pipeline changes for a higher clock
 
@@ -150,38 +151,34 @@ Each change shortens a path that was too long. None changes a result. Timing is 
 - `npu_core.v`: the k-mask update (`rec_we`, `rec_blk`, `rec_col`) is registered one stage after the requantize clamp. The mask is only read by a later job.
 - `npu_loader.v`, read requests: the burst length, address and last-burst flag (four adders deep) are registered and used one cycle later. The next copy is computed while the current request waits for its handshake, so requests are not issued less often. In gather mode, dropped rows are skipped during that wait as well.
 - `npu_loader.v`, read data: each beat is registered with its descriptor before the scatter (mask lookup, kept-byte ranks, lane select). `busy` stays high until that stage is empty.
-- `npu_ew.v`: the square and the output pre-shift are separate stages (13 stages instead of 12). The unit is used through its `can_push`/`has_result` handshake, so the extra stage needs no other change.
-- `npu_core.v`: bias words from the loader are registered before they are written into the bias registers.
+- `npu_core.v`: bias words from the loader are registered before they are written into the bias memory, one two-word distributed RAM per column.
 - `npu_row.v`: the reciprocal steps of softmax read the rounded product from the pass-3 pipeline register (`q4r`) instead of recomputing it. The value is the same and is ready in the same cycle.
 - `npu_loader.v`: in gather mode, the end-of-rows compares for a step of 1 and of 4 run in parallel with the k-mask lookup, which then picks one.
-- `npu_ew.v`: the inputs are registered before the first stage (14 stages). The rounding shift amounts and masks are computed from the parameters one stage ahead, so the rounding step no longer starts with a table lookup.
 - `npu_core.v`: the drain pipeline has 10 stages instead of 8. The tile read and the bias add are separate stages, and the zero-point clamp result is registered before row assembly and the k-mask update.
 - `NPU.v`, `npu_row.v`: the command-queue read pointer and the row unit's X-buffer write enable carry a `max_fanout` attribute, so synthesis replicates their drivers.
 - `npu_core.v`: the requantize shift amounts and rounding mask are registered from the configuration, which changes only while the core is idle.
 - `npu_row.v`, softmax maximum: each class's candidate bytes are selected before the pipeline register, and each word's per-class maximum is registered once more before it updates the running maxima. The last update lands before the row can read them: the row reads them no earlier than three cycles after its last word.
 - `npu_loader.v`, read data: the scatter has a second stage. The first looks up the beat's k-mask bits, the second packs the kept bytes and selects lanes. `busy` waits for both stages.
 - `npu_loader.v`, read requests: the next row address for a step of 1 and of 4 is added in parallel with the k-mask lookup, which then picks one. The last-burst flag is `remaining <= 256 && remaining <= to_page`, which equals `ar_word + burst == row_words` because the burst is the smallest of the three.
-- `npu_ew.v`, `npu_row.v`: the EW result FIFO also stores each word's byte sum, computed when the word is written. The row unit adds that sum to its row sums instead of adding the bytes after the FIFO read.
-- `npu_core.v`: the multiplier-input valid and accumulator clear are replicated (`max_fanout`); each drove the whole 16×16 array.
-- `npu_ew.v`: the output zero point and clamp bounds are read from the slot table one stage early (like the rounding parameters), so the last stage no longer starts with a table lookup.
+- `npu_core.v`: the multiplier-input valid and accumulator clear are replicated (`max_fanout`); each drove the whole array. Each row's X operand register has one copy per 12 columns.
 - `npu_row.v`, LayerNorm: each binary-search step for the mean and variance index takes two cycles (the threshold is registered, then compared). This adds 16 cycles per row, about 0.3% of an inference.
 - `npu_core.v`: the buffer-select mux ends in one operand register set per array row and column, and each DSP uses its input, multiplier and output registers. So no logic sits between a register and a DSP, and the accumulators read a DSP register. The select signals are replicated (`max_fanout`).
 - `npu_core.v`: the drain pipeline has 11 stages. The zero-point add and the clamp are separate stages, and the clamp's two compares run in parallel.
 - `npu_loader.v`, read requests: the gather walk decides from registers only. The k-mask bits from the current row on are held in a shift register with the next mask word read ahead, and a down counter gives the remaining rows.
 - `npu_core.v`: the group-skip scan reads two bitmap words (8 k) per cycle, so it keeps ahead of the array when few k are set.
 - `npu_core.v`: every X and W buffer bank has its own copy of the read address register. One register driving block RAMs all over the chip was a critical path made of routing alone. The GEMM offsets are registered once more before their product.
-- `npu_row.v`: the softmax's second read port and the LayerNorm's second half-row share one address adder, with the choice in its operands.
+- `npu_row.v`: the read addresses of the row buffers come from registers. The softmax's byte address and the second half-row's index have their own registers, so no adder sits in front of a buffer.
 - `NPU.v`: the command queue is distributed RAM instead of 16 entries of flip-flops, and the row unit's table write port is registered. Tables are only read by jobs that start later.
 - `npu_row.v`, LayerNorm: the offset-cache lookup has its own state, which adds one cycle per row.
 - `npu_row.v`, softmax: the row sum's leading-zero count and the output rounding mask are registered before they are used.
 - `npu_loader.v`: the data lane select no longer waits for the row-length test, which only gates the write.
-- `npu_ew.v`: the multipliers' parameters are read from the slot table one stage early, like the rounding parameters.
 
 ## Software
 
 - `fully_connected.h` and `batch_matmul.h` (in `Platform/sw/tflm_patches`) send their GEMMs to the NPU through `project/npu_gemm.cc`. The fused layer uses the same driver.
 - TRANSPOSE and large RESHAPE copies are identity GEMMs on the NPU (multiplier 2^30, shift 1, which is exact).
 - QUANTIZE (float → INT8) reuses the previous element's result when the input repeats. The attention mask is runs of 1.0 and 0.0, and each conversion is a software float division.
+- The row unit's LayerNorm tables (about 1,700 writes per LayerNorm, read from DDR while the NPU keeps it busy) are written in 16 parts, one after each column block of a GEMM that is being issued: LayerNorm 1's during the V projection, LayerNorm 2's during FFN1. The softmax row of a degenerate layer is computed while the last commands of its V projection run. So this CPU work runs while the NPU computes.
 
 ### Cache coherence
 
@@ -231,6 +228,8 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `Backend_top.v`: the register-number compares of the load-use check are made a cycle ahead, like the forwarding matches.
 - `icache_plus.v`, `I_bus.v`, `Fetch_ctrl.v`: the I-cache's tag compare is the last input of the PC and fetch enables. The valid bits are read with the request's index, without the state mux in front.
 - `dcache_pro.v`: the next-state flags and the data-valid flag are built from two tag results (any match, a match on a dirty way), with everything else collected first.
+- `mmu_cache_ctrl.v`, `mmu.v`: the MMU's response register holds both ways' words and the way select, and the way is chosen after it. Before, the D-cache tag compare selected the word in front of the 32-bit register. The value is the same in every cycle.
+- `MEM.v`, `dcache_pro.v`, `way_32Bx512.v`, `data_block32B.v`: the fast load's word offset comes straight from the EX/MEM address, through its own word select. In the cycles that use it, the address select always picks that address. This takes the MMU's address off the path to the write-back result. A simulation-only check compares the two selects.
 
 ### Build settings
 
@@ -242,7 +241,7 @@ The platform's own files are the course template's versions, byte for byte: `bui
 
 ## Verification
 
-- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency [group]]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency. The `gs` group (run separately, as the testbench memory is full) covers the per-group k-skip and merged W bursts: X with whole, per-group and single dead columns, partial last groups, T over 128, K not a multiple of 4, an x_offset with no INT8 zero, and an FFN-like record → gather → group-skip chain. The `ffx` group covers the chain LayerNorm → small X buffer → FFN1 → X buffer → FFN2. The `lnf` and `lnfx` groups cover the LayerNorm with fewer passes, with the constants of real and random LayerNorms, all cache cases, and jobs that fall back to the plain passes in between.
+- **RTL regression:** `Platform/hw/sim/run.sh [seed stall% latency [group]]` runs every unit against a bit-exact Python model (`gen.py`), on an AXI memory model with random stalls and latency. The `gs` group (run separately, as the testbench memory is full) covers the per-group k-skip and merged W bursts: X with whole, per-group and single dead columns, partial last groups, T over 128, K not a multiple of 4, an x_offset with no INT8 zero, and an FFN-like record → gather → group-skip chain. The `ffx` group covers the chain LayerNorm → small X buffer → FFN1 → X buffer → FFN2. The `lnf` and `lnfx` groups cover the LayerNorm with the constants of this model's 17 LayerNorms and of random ones, and all cache cases. The regression was also run with random values in every register and memory at power-up, so that a result cannot depend on state left over from before a reset.
 - **Netlist simulation:** `Platform/hw/sim/netlist.sh` runs the same testbench on Vivado's synthesized netlist. It catches Verilog that simulates and synthesizes differently.
 - **Divider and ALU:** random tests against the RISC-V rules (divider, 40 000 cases with all corner operands) and against the previous ALU (2 million cases).
 - **CPU pipeline:** during development, the whole CPU (with its AXI bridges, a memory model with random latency and a UART model) runs a test program of branches, calls, loads and stores of every width, multiplies and divides. Its register-writeback trace is compared with the trace of the CPU before the timing changes, and its UART output with the same program compiled for the host. Simulation-only checks also compare the registered forwarding selects, the branch flush and the cache index against their direct forms every cycle.
@@ -251,4 +250,4 @@ The platform's own files are the course template's versions, byte for byte: `bui
 - **Host emulator:** `Platform/sw/host/` runs the firmware's model code on a PC with a C++ model of the NPU.
   - It runs the 5 public cases through both the NPU path and the CPU fallback path.
   - It aborts if a monotone softmax row's maximum differs from the true maximum.
-- **Board self-test:** lab menu `l` → `n` tests GEMM, EW and copies against a C reference.
+- **Board self-test:** lab menu `l` → `n` tests GEMM, ADD, ADD+LayerNorm and copies against a C reference.

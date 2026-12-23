@@ -1,11 +1,11 @@
-// GEMM core: operand buffers, a 16 x 16 output-stationary MAC array, and the
+// GEMM core: operand buffers, a 16 x COLS output-stationary MAC array, and the
 // requantization pipeline that turns finished tiles into INT8 output rows.
 //
 // One RUN computes, for every group g of 16 tokens held in the X buffer,
 //   out[16g + r][c] = requant(bias[c] + sum_k (X[16g + r][k] + x_off) * (W[c][k] + w_off))
-// with the 16 output channels c held in W buffer `sbuf`.
+// with the COLS output channels c held in W buffer `sbuf`. COLS is 16, 20 or 24.
 //
-// The array multiplies raw INT8 values, one k per cycle: 256 MAC per cycle.
+// The array multiplies raw INT8 values, one k per cycle: 16 * COLS MAC per cycle.
 // Each DSP48 forms two products that share a weight, (x_hi * 2^16 + x_lo) * w,
 // and the two 16-bit-exact halves are accumulated in fabric. The offsets are
 // added when a tile drains:
@@ -29,8 +29,9 @@
 // row job forwarded there, CFG 14 bits 19 and 20) and its result goes to the big X buffer and the
 // group-skip bitmap instead of the row FIFO, as the X operand of a later RUN
 // with K = 2048: column c of RUN i (since the CFG 15 write) of row r is byte
-// 16i + c of row r, so group g = r / 16 starts at word 512 g. All 16 columns of
-// a RUN are written. The bitmap bit of (g, k) is written by row 0 of the group
+// COLS i + c of row r, so group g = r / 16 starts at word 512 g. Only the
+// vcols valid columns of a RUN are written (the last RUN of 2048 columns may
+// have fewer than COLS). The bitmap bit of (g, k) is written by row 0 of the group
 // and only set by the others, as a LOAD_X does; a byte is nonzero when it
 // differs from the output zero point, so the reading RUN must have x_off =
 // -zp. Group skip is ignored for an ffx RUN itself. The drain writes are the
@@ -38,8 +39,10 @@
 // dispatcher holds X loads until the core is idle).
 // Each finished tile is copied into a shadow bank, so the array starts the next
 // tile while the previous one drains through the requantizer, two values (two
-// adjacent columns of one row) per cycle.
-module npu_core (
+// adjacent columns of one row) per cycle: COLS / 2 cycles per row.
+module npu_core #(
+    parameter COLS = 24                 // output columns of a RUN: 16, 20 or 24
+) (
     input clk,
     input rst_n,
 
@@ -73,12 +76,12 @@ module npu_core (
     input [9:0] xs_waddr,
     input [31:0] xs_wdata,
     input w_sel,
-    input [63:0] w_we,
+    input [4*COLS-1:0] w_we,
     input [35:0] w_waddr,
-    input [511:0] w_wdata,
+    input [32*COLS-1:0] w_wdata,
     input bias_we,
     input bias_sel,
-    input [3:0] bias_idx,
+    input [4:0] bias_idx,
     input [31:0] bias_data,
     input bias_clear,
     input clear_sel,
@@ -89,11 +92,12 @@ module npu_core (
 
     output row_valid,
     output [31:0] row_addr,
-    output [127:0] row_data,
+    output [8*COLS-1:0] row_data,
     output [4:0] row_vc,
     input row_ready,
 
-    // k-skip recording: RUN i covers output columns 16i..16i+15 since rec_reset
+    // k-skip recording: RUN i covers output columns COLS i .. COLS i + COLS - 1
+    // since rec_reset
     input rec_en,
     input rec_reset,
     output reg rec_we,
@@ -116,17 +120,19 @@ module npu_core (
     reg dx_v;
     reg [2:0] dx_grp;
     reg [3:0] dx_row;
-    reg [15:0] dx_byte;         // columns 2 p and 2 p + 1 of the RUN, p = rec_pair
+    reg [15:0] dx_byte;         // columns 2 p and 2 p + 1 of the RUN
     reg [1:0] dx_nz;
-    wire [11:0] dx_word = {dx_grp, rec_blk, rec_pair[2:1]};     // 512 g + (16 i + c) / 4
+    reg [1:0] dx_in;            // ... which of the two are below vcols
+    // 512 g + column / 4; rec_blk and rec_pair are column / 16 and (column % 16) / 2
+    wire [11:0] dx_word = {dx_grp, rec_blk, rec_pair[2:1]};
     wire [31:0] bx_wdata = dx_v ? {dx_byte, dx_byte} : x_wdata;
     wire [15:0] dx_lane = 16'd1 << dx_row;
-    wire [127:0] w_rd [0:7];   // index = buf*4 + bank
+    wire [8*COLS-1:0] w_rd [0:7];   // index = buf*4 + bank
     genvar gb, gw;
     generate
         for (gb = 0; gb < 4; gb = gb + 1) begin : xbank
             // the drain's two columns are sub-banks {p[0], 0} and {p[0], 1}
-            wire dx_sel = gb / 2 == rec_pair[0];
+            wire dx_sel = gb / 2 == rec_pair[0] && dx_in[gb % 2];
             (* dont_touch = "true" *) reg [11:0] ra;
             (* dont_touch = "true" *) reg [9:0] ra_small;
             always @(posedge clk) if (issue) begin
@@ -147,9 +153,9 @@ module npu_core (
         for (gw = 0; gw < 8; gw = gw + 1) begin : wbank
             (* dont_touch = "true" *) reg [8:0] ra;
             always @(posedge clk) if (issue) ra <= wr_next;
-            npu_ram #(.NB(16), .DEPTH(512), .AW(9)) ram (
-                .clk(clk), .we((w_sel == gw / 4) ? w_we[16*(gw%4) +: 16] : 16'd0),
-                .waddr(w_waddr[9*(gw%4) +: 9]), .wdata(w_wdata[128*(gw%4) +: 128]),
+            npu_ram #(.NB(COLS), .DEPTH(512), .AW(9)) ram (
+                .clk(clk), .we((w_sel == gw / 4) ? w_we[COLS*(gw%4) +: COLS] : {COLS{1'b0}}),
+                .waddr(w_waddr[9*(gw%4) +: 9]), .wdata(w_wdata[8*COLS*(gw%4) +: 8*COLS]),
                 .re(1'b1), .raddr(ra), .rdata(w_rd[gw])
             );
         end
@@ -165,7 +171,7 @@ module npu_core (
     genvar gm;
     generate
         for (gm = 0; gm < 4; gm = gm + 1) begin : bmbank
-            wire dsel = gm / 2 == rec_pair[0] && (dx_row == 4'd0 || dx_nz[gm % 2]);
+            wire dsel = gm / 2 == rec_pair[0] && dx_in[gm % 2] && (dx_row == 4'd0 || dx_nz[gm % 2]);
             wire we = dx_v ? dsel : gs_we[gm];
             wire [11:0] wa = dx_v ? dx_word : gs_waddr[12*gm +: 12];
             wire wd = dx_v ? dx_nz[gm % 2] : gs_wdata[gm];
@@ -184,36 +190,34 @@ module npu_core (
         end
     endgenerate
 
-    reg [31:0] bias [0:31];    // index = buf*16 + channel
-    // Bias writes are registered here first (timing: the loader's select
-    // fans out to all 32 words). They land one cycle later, long before a RUN
-    // can read them (wready is set after the loader goes idle).
-    reg b_clear, b_we, b_sel, b_csel;
-    (* max_fanout = 64 *) reg [3:0] b_idx;
+    // Bias: one two-word distributed RAM per column, address = buffer (as
+    // registers the words and their write decode took 2,700 LUTs). A clear
+    // writes zero to all columns of one buffer at once. The writes are
+    // registered here first (timing: the loader's select fans out to all
+    // columns). They land one cycle later, long before a RUN can read them
+    // (wready is set after the loader goes idle).
+    reg b_all, b_we, b_sel;
+    (* max_fanout = 64 *) reg [4:0] b_idx;
     reg [31:0] b_data;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            b_clear <= 0;
-            b_we <= 0;
-        end else begin
-            b_clear <= bias_clear;
-            b_we <= bias_we;
-        end
+        if (!rst_n) b_we <= 0;
+        else b_we <= bias_we || bias_clear;
     end
     always @(posedge clk) begin
-        b_sel <= bias_sel;
-        b_csel <= clear_sel;
+        b_all <= bias_clear;
+        b_sel <= bias_clear ? clear_sel : bias_sel;
         b_idx <= bias_idx;
-        b_data <= bias_data;
+        b_data <= bias_clear ? 32'd0 : bias_data;
     end
-    integer bi;
-    always @(posedge clk) begin
-        if (b_clear) begin
-            for (bi = 0; bi < 16; bi = bi + 1) bias[{b_csel, bi[3:0]}] <= 32'd0;
-        end else if (b_we) begin
-            bias[{b_sel, b_idx}] <= b_data;
+    wire [32*COLS-1:0] bias_rd;      // the words of the RUN being captured
+    genvar gc;
+    generate
+        for (gc = 0; gc < COLS; gc = gc + 1) begin : bcol
+            (* ram_style = "distributed" *) reg [31:0] bias [0:1];
+            always @(posedge clk) if (b_we && (b_all || b_idx == gc)) bias[b_sel] <= b_data;
+            assign bias_rd[32*gc +: 32] = bias[pend_buf];
         end
-    end
+    endgenerate
 
     // ---------------- sequencer ----------------
     reg run;
@@ -229,7 +233,9 @@ module npu_core (
     reg [4:0] pend_vc;
     reg pend_buf;
     reg pend_last;
-    reg [6:0] blk_ctr, run_blk, pend_blk;
+    // first output column / 4 of the RUN: a running base, COLS / 4 per RUN
+    reg [8:0] col_ctr, run_col, pend_col;
+    localparam [8:0] COL_STEP = COLS / 4;
     reg [2:0] pend_grp;
     reg r_gs;
     reg [11:0] tcnt, pend_cnt;     // k issued in the current tile; |S| of the pending tile
@@ -314,10 +320,11 @@ module npu_core (
             cap_pending <= 0;
             c1v <= 0; c2v <= 0; c3v <= 0; c4v <= 0; c5v <= 0; c6v <= 0; c7v <= 0;
             p_hold <= 0;
-            blk_ctr <= 0;
+            col_ctr <= 0;
+            pf_on <= 0;          // else a reset in the middle of a scan leaves stale entries in the queue
         end else begin
             run_done <= 0;
-            if (rec_reset) blk_ctr <= 0;
+            if (rec_reset) col_ctr <= 0;
             if (start && !run) begin
                 run <= 1;
                 r_gs <= gs_en && !ffx;
@@ -327,8 +334,8 @@ module npu_core (
                 gfirst <= 1;
                 lmask <= K[1:0] == 2'd1 ? 4'b0001 : K[1:0] == 2'd2 ? 4'b0011 : K[1:0] == 2'd3 ? 4'b0111 : 4'b1111;
                 rbuf <= sbuf;
-                run_blk <= blk_ctr;
-                if (!rec_reset) blk_ctr <= blk_ctr + 7'd1;
+                run_col <= col_ctr;
+                if (!rec_reset) col_ctr <= col_ctr + COL_STEP;
                 k <= 0;
                 k_max <= K - 12'd1;
                 xbase <= 0;
@@ -363,7 +370,7 @@ module npu_core (
                     pend_rows <= rem_t > 8'd16 ? 5'd16 : rem_t[4:0];
                     pend_vc <= rvc;
                     pend_buf <= rbuf;
-                    pend_blk <= run_blk;
+                    pend_col <= run_col;
                     pend_grp <= g_idx;
                     pend_last <= rem_t <= 8'd16;
                     if (rem_t <= 8'd16) run <= 0;
@@ -438,28 +445,35 @@ module npu_core (
     // Idle cycles feed zero x, so every product and row sum is zero then.
     // xa and wb are the buffer-select registers, shared by a row's or a column's
     // DSPs. keep stops synthesis from moving them into the DSPs, which would put
-    // the bank muxes and the pack adder in front of a DSP input.
-    (* keep = "true" *) reg signed [24:0] xa [0:7];     // x[2p+1] * 2^16 + x[2p]
-    (* keep = "true" *) reg signed [7:0] wb [0:15];
+    // the bank muxes and the pack adder in front of a DSP input. Above 16
+    // columns every row has two copies of xa, one per half of the columns
+    // (dont_touch keeps synthesis from merging them), to bound the fan-out.
+    localparam NXA = COLS > 16 ? 2 : 1;
+    localparam XAC = COLS / NXA;                        // columns per copy
+    (* dont_touch = "true" *) reg signed [24:0] xa [0:8*NXA-1];  // x[2p+1] * 2^16 + x[2p]
+    (* keep = "true" *) reg signed [7:0] wb [0:COLS-1];
     reg signed [7:0] x3 [0:15], x4 [0:15];
-    reg signed [7:0] w3 [0:15], w4 [0:15];
+    reg signed [7:0] w3 [0:COLS-1], w4 [0:COLS-1];
     wire [127:0] x_sel = x_rd[c2s];
-    wire [127:0] w_selw = w_rd[{c2b, c2s}];
+    wire [8*COLS-1:0] w_selw = w_rd[{c2b, c2s}];
     // x_hi * 2^16 + x_lo: the low 16 bits are x_lo sign-extended and only the
     // top 9 bits need an add (x_hi - borrow), not a 25-bit carry chain.
     function [24:0] pack;
         input [15:0] x;            // {x_hi, x_lo}
         pack = {{x[15], x[15:8]} - {8'd0, x[7]}, {8{x[7]}}, x[7:0]};
     endfunction
-    integer ri, ci;
+    integer ri, ci, xi;
     always @(posedge clk) begin
         for (ri = 0; ri < 8; ri = ri + 1)
-            xa[ri] <= c2v ? pack(x_sel[16*ri +: 16]) : 25'sd0;
+            for (xi = 0; xi < NXA; xi = xi + 1)
+                xa[NXA*ri + xi] <= c2v ? pack(x_sel[16*ri +: 16]) : 25'sd0;
         for (ci = 0; ci < 16; ci = ci + 1) begin
-            wb[ci] <= w_selw[8*ci +: 8];
             x3[ci] <= c2v ? x_sel[8*ci +: 8] : 8'd0;
-            w3[ci] <= c2v ? w_selw[8*ci +: 8] : 8'd0;
             x4[ci] <= x3[ci];
+        end
+        for (ci = 0; ci < COLS; ci = ci + 1) begin
+            wb[ci] <= w_selw[8*ci +: 8];
+            w3[ci] <= c2v ? w_selw[8*ci +: 8] : 8'd0;
             w4[ci] <= w3[ci];
         end
     end
@@ -468,48 +482,56 @@ module npu_core (
     // These finish two cycles before the accumulators, then hold: the next
     // tile's first issue waits for this tile's capture.
     reg signed [19:0] rx [0:15];
-    reg signed [19:0] cw [0:15];
+    reg signed [19:0] cw [0:COLS-1];
     integer si;
     always @(posedge clk) begin
-        for (si = 0; si < 16; si = si + 1) begin
+        for (si = 0; si < 16; si = si + 1)
             rx[si] <= (c4f ? 20'sd0 : rx[si]) + x4[si];
+        for (si = 0; si < COLS; si = si + 1)
             cw[si] <= (c4f ? 20'sd0 : cw[si]) + w4[si];
-        end
     end
 
     // ---------------- MAC array ----------------
-    wire signed [32:0] p_dsp [0:127];
-    wire signed [26:0] p_out [0:255];   // index = row*16 + column
+    wire signed [32:0] p_dsp [0:8*COLS-1];
+    wire signed [26:0] p_out [0:16*COLS-1];   // index = row*COLS + column
     genvar r, c;
     generate
         for (r = 0; r < 8; r = r + 1) begin : row
-            for (c = 0; c < 16; c = c + 1) begin : col
-                npu_mul mul (.clk(clk), .a(xa[r]), .b(wb[c]), .p(p_dsp[16*r + c]));
-                npu_acc2 acc (.clk(clk), .p(p_dsp[16*r + c]), .clr(c6f),
-                              .lo(p_out[32*r + c]), .hi(p_out[32*r + 16 + c]));
+            for (c = 0; c < COLS; c = c + 1) begin : col
+                npu_mul mul (.clk(clk), .a(xa[NXA*r + c/XAC]), .b(wb[c]), .p(p_dsp[COLS*r + c]));
+                npu_acc2 acc (.clk(clk), .p(p_dsp[COLS*r + c]), .clr(c6f),
+                              .lo(p_out[2*COLS*r + c]), .hi(p_out[2*COLS*r + COLS + c]));
             end
         end
     endgenerate
 
     // ---------------- capture + drain ----------------
-    reg signed [26:0] shadow [0:255];
-    reg [31:0] bias_sh [0:15];
+    reg signed [26:0] shadow [0:511];   // index = row*32 + column (below COLS)
+    reg [31:0] bias_sh [0:COLS-1];
     reg signed [19:0] rx_sh [0:15];
-    reg signed [19:0] cw_sh [0:15];
+    reg signed [19:0] cw_sh [0:COLS-1];
     reg [3:0] dr;
-    reg [2:0] dp;              // column pair: columns 2 dp and 2 dp + 1
+    reg [3:0] dp;              // column pair: columns 2 dp and 2 dp + 1
+    localparam [3:0] DP_LAST = COLS / 2 - 1;
     reg [4:0] d_rows;
     reg [31:0] d_addr;
     reg [4:0] d_vc;
-    reg [6:0] d_blk;
+    reg [8:0] d_col;
     reg [2:0] d_grp;
+    genvar sr, sc;
+    generate
+        for (sr = 0; sr < 16; sr = sr + 1) begin : shrow
+            for (sc = 0; sc < COLS; sc = sc + 1) begin : shcol
+                always @(posedge clk) if (capture) shadow[32*sr + sc] <= p_out[COLS*sr + sc];
+            end
+        end
+    endgenerate
     integer hi;
     always @(posedge clk) begin
         if (capture) begin
-            for (hi = 0; hi < 256; hi = hi + 1) shadow[hi] <= p_out[hi];
-            for (hi = 0; hi < 16; hi = hi + 1) begin
-                bias_sh[hi] <= bias[{pend_buf, hi[3:0]}];
-                rx_sh[hi] <= rx[hi];
+            for (hi = 0; hi < 16; hi = hi + 1) rx_sh[hi] <= rx[hi];
+            for (hi = 0; hi < COLS; hi = hi + 1) begin
+                bias_sh[hi] <= bias_rd[32*hi +: 32];
                 cw_sh[hi] <= cw[hi];
             end
         end
@@ -535,7 +557,7 @@ module npu_core (
     reg [3:0] f_count;
     reg [2:0] inflight;
     wire row_start_ok = {1'b0, f_count} + {2'd0, inflight} < FD;
-    wire d_step = drain_busy && (dp != 3'd0 || row_start_ok);
+    wire d_step = drain_busy && (dp != 4'd0 || row_start_ok);
     wire row_push;
     wire row_done;             // a drained row leaves the pipeline (pushed unless ffx)
 
@@ -547,11 +569,11 @@ module npu_core (
     // cycle.
     localparam NS = 11;
     reg qv [1:NS];
-    reg [2:0] qp [1:NS];
+    reg [3:0] qp [1:NS];
     reg qe [1:NS];
     reg [31:0] qa [1:NS];
     reg [4:0] qn [1:NS];
-    reg [6:0] qb [1:NS];
+    reg [8:0] qb [1:NS];
     reg [3:0] qr [1:NS];       // row of the tile, group of the tile (ffx writes)
     reg [2:0] qg [1:NS];
     reg signed [26:0] s0 [0:1];
@@ -582,17 +604,17 @@ module npu_core (
                 d_rows <= pend_rows;
                 d_addr <= pend_addr;
                 d_vc <= pend_vc;
-                d_blk <= pend_blk;
+                d_col <= pend_col;
                 d_grp <= pend_grp;
             end else if (d_step) begin
-                dp <= dp + 3'd1;
-                if (dp == 3'd7) begin
+                dp <= dp == DP_LAST ? 4'd0 : dp + 4'd1;
+                if (dp == DP_LAST) begin
                     dr <= dr + 4'd1;
                     d_addr <= d_addr + {16'd0, out_stride};
                     if ({1'b0, dr} == d_rows - 5'd1) drain_busy <= 0;
                 end
             end
-            inflight <= inflight + {2'd0, d_step && dp == 3'd0} - {2'd0, row_done};
+            inflight <= inflight + {2'd0, d_step && dp == 4'd0} - {2'd0, row_done};
         end
     end
 
@@ -630,7 +652,7 @@ module npu_core (
             for (qi = 1; qi <= NS; qi = qi + 1) qv[qi] <= 0;
         end else begin
             qv[1] <= d_step;
-            qp[1] <= dp; qe[1] <= dp == 3'd7; qa[1] <= d_addr; qn[1] <= d_vc; qb[1] <= d_blk;
+            qp[1] <= dp; qe[1] <= dp == DP_LAST; qa[1] <= d_addr; qn[1] <= d_vc; qb[1] <= d_col;
             qr[1] <= dr; qg[1] <= d_grp;
             for (qi = 2; qi <= NS; qi = qi + 1) begin
                 qv[qi] <= qv[qi - 1]; qp[qi] <= qp[qi - 1]; qe[qi] <= qe[qi - 1];
@@ -674,8 +696,8 @@ module npu_core (
     end
 
     // ---------------- row assembly + FIFO ----------------
-    reg [127:0] rowbuf;
-    reg [127:0] row_next;
+    reg [8*COLS-1:0] rowbuf;
+    reg [8*COLS-1:0] row_next;
     always @* begin
         row_next = rowbuf;
         row_next[16*qp[NS] +: 16] = {c7[1], c7[0]};
@@ -694,10 +716,13 @@ module npu_core (
         dx_row <= qr[NS];
         dx_byte <= {c7[1], c7[0]};
         dx_nz <= {c7[1] != zp[7:0], c7[0] != zp[7:0]};
+        dx_in <= col_in;
     end
-    wire [1:0] rec_set;
-    assign rec_set[0] = {1'b0, qp[NS], 1'b0} < qn[NS] && c7[0] != zp[7:0];
-    assign rec_set[1] = {1'b0, qp[NS], 1'b1} < qn[NS] && c7[1] != zp[7:0];
+    // Columns at or beyond vcols are written nowhere: not the k-mask, and in ffx
+    // not the X buffer or the bitmap (past column 2047 is the next group).
+    wire [1:0] col_in = {{qp[NS], 1'b1} < qn[NS], {qp[NS], 1'b0} < qn[NS]};
+    wire [1:0] rec_set = col_in & {c7[1] != zp[7:0], c7[0] != zp[7:0]};
+    wire [8:0] col_word = qb[NS] + {6'd0, qp[NS][3:1]};     // column / 4
     // Registered one stage: the k-mask update (a read-modify-write of a
     // distributed RAM) no longer follows the requantize clamp in the same
     // cycle. The mask is read only by a later job, long after this one drains.
@@ -706,12 +731,12 @@ module npu_core (
         else rec_we <= rec_en && qv[NS] && (rec_set[0] || rec_set[1]);
     end
     always @(posedge clk) begin
-        rec_blk <= qb[NS];
-        rec_pair <= qp[NS];
+        rec_blk <= col_word[8:2];
+        rec_pair <= {col_word[1:0], qp[NS][0]};
         rec_v <= rec_set;
     end
 
-    reg [164:0] fifo [0:FD-1];
+    reg [8*COLS+36:0] fifo [0:FD-1];     // {vc, addr, data}
     reg [2:0] f_wr, f_rd;
     wire f_pop = row_valid && row_ready;
     always @(posedge clk or negedge rst_n) begin
@@ -729,9 +754,9 @@ module npu_core (
         end
     end
     assign row_valid = f_count != 0;
-    assign row_data = fifo[f_rd][127:0];
-    assign row_addr = fifo[f_rd][159:128];
-    assign row_vc = fifo[f_rd][164:160];
+    assign row_data = fifo[f_rd][8*COLS-1:0];
+    assign row_addr = fifo[f_rd][8*COLS+31:8*COLS];
+    assign row_vc = fifo[f_rd][8*COLS+36:8*COLS+32];
 
     assign idle = !run && !cap_pending && !p_hold && !drain_busy && inflight == 0 &&
                   !c1v && !c2v && !c3v && !c4v && !c5v && !c6v && !c7v && f_count == 0 && !rec_we && !dx_v;

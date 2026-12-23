@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Generate NPU test vectors, commands, and exact TFLM-style expected outputs."""
-import math, random, sys
+import math, random, re, sys
 import numpy as np
 import os
 
+# output columns of the MAC array
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "srcs", "NPU.v")) as _f:
+    COLS = int(re.search(r"parameter\s+COLS\s*=\s*(\d+)", _f.read()).group(1))
+
 BASE = 0x60000000
-MEMB = 1 << 22
+MEMB = 1 << 23
 rng = np.random.default_rng(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
 mem = np.zeros(MEMB, dtype=np.uint8)
 cmds = []
@@ -52,11 +56,15 @@ def quantize_multiplier(real):
         e += 1
     return q, e
 
+def padded(n):
+    # n rounded up to whole blocks of COLS columns
+    return (n + COLS - 1) // COLS * COLS
+
 def cmd(f7, a, b):
     cmds.append((f7, a & 0xFFFFFFFF, b & 0xFFFFFFFF))
 
 def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, amin, amax, xload=True, blk=0, oblk=0, wait=True):
-    # blk: k-major W stored per 16-column block, block j at wa + j * blk (rows of 16 bytes, ws = 16)
+    # blk: k-major W stored per block of COLS columns, block j at wa + j * blk (rows of COLS bytes, ws = COLS)
     # oblk: output stored per 16-column block too, block j at oa + j * oblk (rows os_ bytes apart)
     k4 = (K + 3) // 4
     tc = min(T, 128, (4096 // k4) * 16)
@@ -66,15 +74,15 @@ def gemm(T, K, N, xa, xs, wa, ws, km, ba, oa, os_, xoff, woff, mult, shift, zp, 
             cmd(0x00, v, i)
         if xload:
             cmd(0x10, BASE + xa + t0 * xs, (tt << 16) | xs)
-        nb = (N + 15) // 16
+        nb = (N + COLS - 1) // COLS
         def lw(j):
-            waddr = wa + (j * blk if blk else j * 16 if km else j * 16 * ws)
-            cmd(0x20 | (j & 1) | (2 if km else 0), BASE + waddr, (BASE + ba + 64 * j) if ba is not None else 0)
+            waddr = wa + (j * blk if blk else j * COLS if km else j * COLS * ws)
+            cmd(0x20 | (j & 1) | (2 if km else 0), BASE + waddr, (BASE + ba + 4 * COLS * j) if ba is not None else 0)
         lw(0)
         if nb > 1:
             lw(1)
         for j in range(nb):
-            cmd(0x30 | (j & 1), BASE + oa + t0 * os_ + j * (oblk or 16), min(16, N - 16 * j))
+            cmd(0x30 | (j & 1), BASE + oa + t0 * os_ + j * (oblk or COLS), min(COLS, N - COLS * j))
             if j + 2 < nb:
                 lw(j + 2)
     if wait:
@@ -95,13 +103,13 @@ def test(name, T, K, N, xs=None, ws=None, km=False, os_=None, xoff=0, woff=0, bi
         Wn = W[:, :N].T
     else:
         ws = ws or K
-        W = draw((N + 16, ws))
+        W = draw((padded(N), ws))
         Wn = W[:N, :K]
     xa = alloc(T * xs, skew=xskew)
     mem[xa:xa + T * xs] = X.astype(np.int8).view(np.uint8).ravel()
     wa = alloc(W.size)
     mem[wa:wa + W.size] = W.astype(np.int8).view(np.uint8).ravel()
-    B = rng.integers(-20000, 20000, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    B = rng.integers(-20000, 20000, size=(padded(N),), dtype=np.int64)
     ba = None
     if bias:
         ba = alloc(4 * B.size)
@@ -163,18 +171,18 @@ def skip_test(name, T, K1, N1, N2, frac_dead=0.7, kmajor=False):
     keep = (Y != zp1).any(axis=0)
     kp = int(keep.sum())
     assert 0 < kp < N1
-    W2 = rng.integers(-128, 128, size=(N2 + 16, N1), dtype=np.int64)
-    B2 = rng.integers(-20000, 20000, size=((N2 + 15) // 16 * 16,), dtype=np.int64)
+    W2 = rng.integers(-128, 128, size=(padded(N2), N1), dtype=np.int64)
+    B2 = rng.integers(-20000, 20000, size=(padded(N2),), dtype=np.int64)
     w2 = alloc(W2.size); mem[w2:w2 + W2.size] = W2.astype(np.int8).view(np.uint8).ravel()
     b2 = alloc(4 * B2.size); mem[b2:b2 + 4 * B2.size] = B2.astype(np.int32).view(np.uint8)
     oa = alloc(T * N2 + 8)
     m2, s2 = quantize_multiplier(0.0009)
     acc2 = (Y + 128) @ W2[:N2].T + B2[:N2]
     Z = np.array([[min(max(mbqm(int(acc2[t, n]), m2, s2) - 5, -128), 127) for n in range(N2)] for t in range(T)])
-    if kmajor:                               # W2 stored [N1][N2+16] (k-major), gathered by row
+    if kmajor:                               # W2 stored [N1][padded N2] (k-major), gathered by row
         w2k = alloc(W2.size)
         mem[w2k:w2k + W2.size] = np.ascontiguousarray(W2.T).astype(np.int8).view(np.uint8).ravel()
-        w2, ws2 = w2k, N2 + 16
+        w2, ws2 = w2k, padded(N2)
     else:
         ws2 = N1
     cmd(0x00, 0x4 | (N1 << 16), 15)         # apply, rows of N1 bytes
@@ -190,12 +198,12 @@ if which in ("all", "skip", "netlist"):
 if which in ("all", "skip"):
     skip_test("gath_wide", 125, 32, 2048, 32, frac_dead=0.3, kmajor=True)
 def blocked(Wkn):
-    # [K][N] -> [N/16][K][16] (N padded to 16)
+    # [K][N] -> [N/COLS][K][COLS] (N padded to COLS)
     K, N = Wkn.shape
-    nb = (N + 15) // 16
-    P = np.zeros((K, nb * 16), dtype=np.int64)
+    nb = (N + COLS - 1) // COLS
+    P = np.zeros((K, nb * COLS), dtype=np.int64)
     P[:, :N] = Wkn
-    return np.ascontiguousarray(P.reshape(K, nb, 16).transpose(1, 0, 2))
+    return np.ascontiguousarray(P.reshape(K, nb, COLS).transpose(1, 0, 2))
 
 def gs_pattern(T, K, zero, frac_dead=0.3, frac_group=0.4):
     # X with whole columns, per-group columns and single entries at `zero`, in runs
@@ -233,14 +241,14 @@ def gs_test(name, T, K, N, xoff, km=False, blkw=False):
         wa = alloc(Wm.size)
         mem[wa:wa + Wm.size] = Wm.astype(np.int8).view(np.uint8).ravel()
         Wn = Wkn.T
-        ws = 16 if blkw else N
+        ws = COLS if blkw else N
     else:
-        Wn = rng.integers(-128, 128, size=(N + 16, K), dtype=np.int64)
+        Wn = rng.integers(-128, 128, size=(padded(N), K), dtype=np.int64)
         wa = alloc(Wn.size)
         mem[wa:wa + Wn.size] = Wn.astype(np.int8).view(np.uint8).ravel()
         Wn = Wn[:N]
         ws = K
-    B = rng.integers(-20000, 20000, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    B = rng.integers(-20000, 20000, size=(padded(N),), dtype=np.int64)
     ba = alloc(4 * B.size)
     mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
     oa = alloc(T * N + 8)
@@ -249,13 +257,13 @@ def gs_test(name, T, K, N, xoff, km=False, blkw=False):
     acc = (X + xoff) @ (Wn + woff).T + B[:N]
     Z = np.array([[min(max(mbqm(int(acc[t, n]), mult, shift) + 4, -128), 127) for n in range(N)] for t in range(T)])
     cmd(0x00, 0x8, 15)
-    gemm(T, K, N, xa, K, wa, ws, km, ba, oa, N, xoff, woff, mult, shift, 4, -128, 127, blk=(K * 16 if blkw else 0))
+    gemm(T, K, N, xa, K, wa, ws, km, ba, oa, N, xoff, woff, mult, shift, 4, -128, 127, blk=(K * COLS if blkw else 0))
     cmd(0x00, 0, 15)
     checks.append((oa, Z, N, name))
 
 def gs_skip_test(name, T, N1, N2, gs=True):
     # FFN-like chain: GEMM A copies X1 (identity W, out = X1) recording the
-    # k-mask (dead value -128); GEMM B gathers W2 stored per 16-column block
+    # k-mask (dead value -128); GEMM B gathers W2 stored per block of columns
     # (merged bursts) and skips per group.
     X1 = gs_pattern(T, N1, -128)
     X1[:, rng.random(N1) < 0.05] = -128
@@ -275,42 +283,49 @@ def gs_skip_test(name, T, N1, N2, gs=True):
     Wb = blocked(W2)
     w2 = alloc(Wb.size)
     mem[w2:w2 + Wb.size] = Wb.astype(np.int8).view(np.uint8).ravel()
-    B2 = rng.integers(-20000, 20000, size=((N2 + 15) // 16 * 16,), dtype=np.int64)
+    B2 = rng.integers(-20000, 20000, size=(padded(N2),), dtype=np.int64)
     b2 = alloc(4 * B2.size); mem[b2:b2 + 4 * B2.size] = B2.astype(np.int32).view(np.uint8)
     oa = alloc(T * N2 + 8)
     m2, s2 = quantize_multiplier(0.0009)
     acc2 = (X1 + 128) @ (W2 - 3) + B2[:N2]
     Z = np.array([[min(max(mbqm(int(acc2[t, n]), m2, s2) - 5, -128), 127) for n in range(N2)] for t in range(T)])
     cmd(0x00, (0xC if gs else 0x4) | (N1 << 16), 15)
-    gemm(T, kp, N2, ya, N1, w2, 16, True, b2, oa, N2, 128, -3, m2, s2, -5, -128, 127, blk=N1 * 16)
+    gemm(T, kp, N2, ya, N1, w2, COLS, True, b2, oa, N2, 128, -3, m2, s2, -5, -128, 127, blk=N1 * COLS)
     cmd(0x00, 0, 15)
     checks.append((oa, Z, N2, name + f"_b(k'={kp}/{N1})"))
 
-def vblk_test(name, T, K, N, R, n0, n1):
-    # GEMM A writes V per 16-column block [N/16][T][16]; GEMM B reads columns
-    # n0 .. n0 + n1 of it as blocked k-major W (the P.V of an attention layer).
+def vblk_test(name, T, K, N, R, head=0, n1=0):
+    # GEMM A writes V per block of COLS columns [n1/COLS][T][COLS], one GEMM per
+    # n1 columns (heads); GEMM B reads head's V as blocked k-major W (the P.V of
+    # an attention layer).
+    n1 = n1 or N
+    hb = (n1 + COLS - 1) // COLS                 # blocks per head
     X = rng.integers(-128, 128, size=(T, K), dtype=np.int64)
-    W1 = rng.integers(-128, 128, size=(N, K), dtype=np.int64)
+    W1 = rng.integers(-128, 128, size=(N + COLS, K), dtype=np.int64)
     xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
     w1 = alloc(W1.size); mem[w1:w1 + W1.size] = W1.astype(np.int8).view(np.uint8).ravel()
-    va = alloc(T * N + 8)
+    va = alloc(N // n1 * hb * T * COLS + 8)
     m1, s1 = quantize_multiplier(0.0004)
-    V = np.array([[min(max(mbqm(int(a), m1, s1) + 3, -128), 127) for a in row] for row in (X + 5) @ W1.T])
-    gemm(T, K, N, xa, K, w1, K, False, None, va, 16, 5, 0, m1, s1, 3, -128, 127, oblk=T * 16)
-    for j in range(N // 16):
-        checks.append((va + j * T * 16, V[:, 16 * j:16 * j + 16], 16, f"{name}_a{j}"))
+    V = np.array([[min(max(mbqm(int(a), m1, s1) + 3, -128), 127) for a in row] for row in (X + 5) @ W1[:N].T])
+    for h in range(N // n1):
+        gemm(T, K, n1, xa, K, w1 + h * n1 * K, K, False, None, va + h * hb * T * COLS, COLS, 5, 0, m1, s1, 3,
+             -128, 127, oblk=T * COLS)
+        for j in range(hb):
+            cols = V[:, h * n1:(h + 1) * n1][:, COLS * j:COLS * j + COLS]
+            checks.append((va + (h * hb + j) * T * COLS, cols, COLS, f"{name}_a{h}.{j}"))
     P = rng.integers(-128, 128, size=(R, T), dtype=np.int64)
     pa = alloc(P.size); mem[pa:pa + P.size] = P.astype(np.int8).view(np.uint8).ravel()
     m2, s2 = quantize_multiplier(0.0006)
-    acc = (P + 128) @ (V[:, n0:n0 + n1] - 3)
+    acc = (P + 128) @ (V[:, head * n1:(head + 1) * n1] - 3)
     Z = np.array([[min(max(mbqm(int(a), m2, s2) - 7, -128), 127) for a in row] for row in acc])
     oa = alloc(R * n1 + 8)
-    gemm(R, T, n1, pa, T, va + n0 * T, 16, True, None, oa, n1, 128, -3, m2, s2, -7, -128, 127, blk=T * 16)
+    gemm(R, T, n1, pa, T, va + head * hb * T * COLS, COLS, True, None, oa, n1, 128, -3, m2, s2, -7, -128, 127,
+         blk=T * COLS)
     checks.append((oa, Z, n1, name + "_b"))
 
 if which in ("all", "gs", "vblk"):
-    vblk_test("vblk_deg", 125, 32, 96, 1, 0, 96)
-    vblk_test("vblk_head", 37, 24, 128, 37, 64, 64)
+    vblk_test("vblk_deg", 125, 32, 100, 1)
+    vblk_test("vblk_head", 37, 24, 128, 37, head=1, n1=64)
 
 if which in ("gs", "netlist"):
     gs_test("gs_row", 125, 301, 40, 7)
@@ -332,11 +347,11 @@ def dp_run(name, X, W, xoff, woff, real, gs=False):
     # GEMM of the given X [T][K] and W [N][K]
     T, K = X.shape
     N = W.shape[0]
-    Wm = np.zeros((N + 16, K), dtype=np.int64)
+    Wm = np.zeros((padded(N), K), dtype=np.int64)
     Wm[:N] = W
     xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
     wa = alloc(Wm.size); mem[wa:wa + Wm.size] = Wm.astype(np.int8).view(np.uint8).ravel()
-    B = rng.integers(-500, 500, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    B = rng.integers(-500, 500, size=(padded(N),), dtype=np.int64)
     ba = alloc(4 * B.size); mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
     oa = alloc(T * N + 8)
     mult, shift = quantize_multiplier(real)
@@ -401,130 +416,46 @@ if which in ("all", "dp", "gs", "netlist"):
 if which == "perf":
     test("perf", 125, 512, 64)
 
-ew_expected = []
-def qm_smaller(real):
-    m, e = quantize_multiplier(real)
-    assert e <= 0
-    return m, e
+def requant(acc, mult, shift, zp, amin=-128, amax=127):
+    # mbqm over an int64 array (acc fits in int32)
+    ab = (acc.astype(np.int64) << max(shift, 0)) * mult
+    x = ab + np.where(ab >= 0, 1 << 30, 1 - (1 << 30))
+    q = np.where(x >= 0, x >> 31, -((-x) >> 31))
+    rs = max(-shift, 0)
+    mask = (1 << rs) - 1
+    q = (q >> rs) + ((q & mask) > ((mask >> 1) + (q < 0)))
+    return np.clip(q + zp, amin, amax)
 
-def ew_test(n_quads):
-    slots = []
-    for slot in range(8):
-        mode = slot % 4
-        while True:
-            sa, sb, so = [float(10 ** rng.uniform(-3, 0)) for _ in range(3)]
-            mx = 2.0 * max(sa, sb)
-            lim = mx * mx / ((1 << 14) * so / 100.0) if mode == 3 else mx / ((1 << 20) * so)
-            if mode == 0 or lim < 0.5:
-                break
-        za, zb, zo = [int(rng.integers(-128, 128)) for _ in range(3)]
-        p = dict(oa=-za, ob=-zb, zo=zo, mode=mode, l1=0, m1=0, r1=0, m2=0, r2=0)
-        if mode == 0:
-            m, sh = quantize_multiplier(sa * sb / so)
-            p.update(lo=max(sh, 0), mo=m, ro=max(-sh, 0))
-        else:
-            ls = 7 if mode == 3 else 20
-            mx = 2.0 * max(sa, sb)
-            m1, s1 = qm_smaller(sa / mx)
-            m2, s2 = qm_smaller(sb / mx)
-            if mode == 3:
-                so = so / 100.0
-                om, os_ = qm_smaller(mx * mx / ((1 << (2 * ls)) * so))
-            else:
-                om, os_ = qm_smaller(mx / ((1 << ls) * so))
-            p.update(l1=ls, m1=m1, r1=-s1, m2=m2, r2=-s2, lo=0, mo=om, ro=-os_)
-        p.update(mn=-128, mx=127)
-        if slot == 5:
-            p.update(mn=zo, mx=127)  # relu-like clamp
-        slots.append(p)
-        fields = [p["oa"], p["ob"], p["l1"], p["m1"], p["r1"], p["m2"], p["r2"], p["lo"], p["mo"], p["ro"], p["zo"], p["mn"], p["mx"], p["mode"]]
-        for f, v in enumerate(fields):
-            cmd(0x60, v, (slot << 4) | f)
-    def ref(p, a, b):
-        a2, b2 = a + p["oa"], b + p["ob"]
-        if p["mode"] == 0:
-            raw = a2 * b2
-        else:
-            qa = mbqm(wrap32(a2 << p["l1"]), p["m1"], -p["r1"])
-            qb = mbqm(wrap32(b2 << p["l1"]), p["m2"], -p["r2"])
-            raw = qa + qb if p["mode"] == 1 else qa - qb
-            if p["mode"] == 3:
-                raw = wrap32(raw * raw)
-        o = mbqm(wrap32(raw << p["lo"]), p["mo"], -p["ro"]) + p["zo"]
-        return min(max(o, p["mn"]), p["mx"])
-    pending = 0
-    for q in range(n_quads):
-        slot = q % 8
-        a = rng.integers(-128, 128, size=4)
-        b = rng.integers(-128, 128, size=4)
-        aw = sum((int(x) & 0xFF) << (8 * i) for i, x in enumerate(a))
-        bw = sum((int(x) & 0xFF) << (8 * i) for i, x in enumerate(b))
-        cmd(0x70 | slot, aw, bw)
-        exp = 0
-        for i in range(4):
-            exp |= (ref(slots[slot], int(a[i]), int(b[i])) & 0xFF) << (8 * i)
-        ew_expected.append(exp)
-        pending += 1
-        if pending == 32 or q == n_quads - 1:
-            for _ in range(pending):
-                cmd(0x78, 0, 0)
-            pending = 0
+def put(a, **kw):
+    b = np.ascontiguousarray(a).astype(np.int8).view(np.uint8).ravel()
+    at = alloc(b.size, **kw)
+    mem[at:at + b.size] = b
+    return at
 
-def make_slot(slot, mode):
-    """Random parameters for one EW slot, written with EW_CFG commands."""
-    while True:
-        # redraw scales whose output multiplier would need a left shift
-        sa, sb, so = [float(10 ** rng.uniform(-3, 0)) for _ in range(3)]
-        mx = 2.0 * max(sa, sb)
-        lim = mx * mx / ((1 << 14) * so / 100.0) if mode == 3 else mx / ((1 << 20) * so)
-        if mode == 0 or lim < 0.5:
-            break
-    za, zb, zo = [int(rng.integers(-128, 128)) for _ in range(3)]
-    p = dict(oa=-za, ob=-zb, zo=zo, mode=mode, l1=0, m1=0, r1=0, m2=0, r2=0)
-    if mode == 0:
-        m, sh = quantize_multiplier(sa * sb / so)
-        p.update(lo=max(sh, 0), mo=m, ro=max(-sh, 0))
-    else:
-        ls = 7 if mode == 3 else 20
-        mx = 2.0 * max(sa, sb)
-        m1, s1 = qm_smaller(sa / mx)
-        m2, s2 = qm_smaller(sb / mx)
-        if mode == 3:
-            so = so / 100.0
-            om, os_ = qm_smaller(mx * mx / ((1 << (2 * ls)) * so))
-        else:
-            om, os_ = qm_smaller(mx / ((1 << ls) * so))
-        p.update(l1=ls, m1=m1, r1=-s1, m2=m2, r2=-s2, lo=0, mo=om, ro=-os_)
-    p.update(mn=-128, mx=127)
-    fields = [p["oa"], p["ob"], p["l1"], p["m1"], p["r1"], p["m2"], p["r2"], p["lo"], p["mo"], p["ro"], p["zo"], p["mn"], p["mx"], p["mode"]]
-    for f, v in enumerate(fields):
-        cmd(0x60, v, (slot << 4) | f)
-    return p
+status_expected = []
+def kmask_count(n):
+    # STATUS with the k-mask count (after a WAIT: STATUS does not queue)
+    cmd(0x40, 0, 0)
+    cmd(0x58, 0, 0)
+    status_expected.append(n)
 
-def ew_ref(p, a, b):
-    a2, b2 = a + p["oa"], b + p["ob"]
-    if p["mode"] == 0:
-        raw = a2 * b2
-    else:
-        qa = mbqm(wrap32(a2 << p["l1"]), p["m1"], -p["r1"])
-        qb = mbqm(wrap32(b2 << p["l1"]), p["m2"], -p["r2"])
-        raw = qa + qb if p["mode"] == 1 else qa - qb
-        if p["mode"] == 3:
-            raw = wrap32(raw * raw)
-    o = mbqm(wrap32(raw << p["lo"]), p["mo"], -p["ro"]) + p["zo"]
-    return min(max(o, p["mn"]), p["mx"])
+def put32(a):
+    at = alloc(4 * a.size)
+    mem[at:at + 4 * a.size] = a.astype(np.int32).view(np.uint8)
+    return at
 
-def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, slot, fwd=False, small=False):
+# ---------------- row unit: ADD and LayerNorm ----------------
+def row_cfg(o_base, a_stride, b_stride, o_stride, rows, words, mono=0, fwd=False, small=False):
     cmd(0x00, BASE + o_base, 11)
     cmd(0x00, (b_stride << 16) | a_stride, 12)
     cmd(0x00, o_stride, 13)
-    cmd(0x00, (int(small) << 20) | (int(fwd) << 19) | (slot << 16) | (words << 8) | rows, 14)
+    cmd(0x00, (int(small) << 20) | (int(fwd) << 19) | (mono << 16) | (words << 8) | rows, 14)
 
 def fwd_gemm(name, X, N):
     """GEMM on X rows the previous row job forwarded into the X buffer (no LOAD_X)."""
     T, K = X.shape
-    W = rng.integers(-128, 128, size=(N + 16, K), dtype=np.int64)
-    B = rng.integers(-20000, 20000, size=((N + 15) // 16 * 16,), dtype=np.int64)
+    W = rng.integers(-128, 128, size=(padded(N), K), dtype=np.int64)
+    B = rng.integers(-20000, 20000, size=(padded(N),), dtype=np.int64)
     wa = alloc(W.size); mem[wa:wa + W.size] = W.astype(np.int8).view(np.uint8).ravel()
     ba = alloc(4 * B.size); mem[ba:ba + 4 * B.size] = B.astype(np.int32).view(np.uint8)
     oa = alloc(T * N + 8)
@@ -538,35 +469,83 @@ def fwd_gemm(name, X, N):
     gemm(T, K, N, 0, K, wa, K, False, ba, oa, N, xoff, woff, mult, shift, zp, -128, 127, xload=False)
     checks.append((oa, exp, N, name))
 
-def ew_row_test(name, rows, words, astr, bstr, ostr, mode=1, skew=0):
-    p = make_slot(6, mode)
-    nb = words * 4
-    A = rng.integers(-128, 128, size=(rows, astr), dtype=np.int64)
-    B = rng.integers(-128, 128, size=(rows, bstr), dtype=np.int64)
-    aa = alloc(A.size); mem[aa:aa + A.size] = A.astype(np.int8).view(np.uint8).ravel()
-    ba = alloc(B.size); mem[ba:ba + B.size] = B.astype(np.int8).view(np.uint8).ravel()
-    oa = alloc(rows * ostr + 16, skew=skew)
-    exp = np.array([[ew_ref(p, int(A[r, i]), int(B[r, i])) for i in range(nb)] for r in range(rows)])
-    row_cfg(oa, astr, bstr, ostr, rows, words, 6)
-    cmd(0x18, BASE + aa, BASE + ba)
-    cmd(0x40, 0, 0)
-    checks.append((oa, exp, ostr, name))
-
-# ---- fast LayerNorm path (npu_mq): parameter sets and the constants software derives ----
-# EW slots 0..5 of LayerNorms 0, 1, 7, 10, 12, 16 of models/bert_npu.tflite, fields in EW_CFG order
-REAL_LN = {
-    0: [[35, -95, 7, 1073741824, 0, 1142771151, 7, 0, 1338775719, 18, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952646, 7, -128, -128, 127, 0], [-95, 128, 0, 0, 0, 0, 0, 0, 1662680959, 9, 3, -128, 127, 0], [-11, -3, 20, 1855509947, 1, 1073741824, 0, 0, 1073741824, 18, 3, -128, 127, 2], [35, 128, 0, 0, 0, 0, 0, 0, 1239495086, 6, -58, -128, 127, 0], [58, -3, 20, 1073741824, 0, 1703825642, 5, 0, 1098225501, 18, -56, -128, 127, 1]],
-    1: [[54, -11, 7, 1073741824, 0, 2020745576, 9, 0, 2129629777, 19, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952482, 7, -128, -128, 127, 0], [-11, 128, 0, 0, 0, 0, 0, 0, 1715416755, 12, -48, -128, 127, 0], [48, 48, 20, 2075160691, 1, 1073741824, 0, 0, 1073741824, 18, -48, -128, 127, 2], [54, 128, 0, 0, 0, 0, 0, 0, 1390209304, 7, -85, -128, 127, 0], [85, 48, 20, 1073741824, 0, 1637654111, 4, 0, 1073741824, 18, -85, -128, 127, 1]],
-    7: [[78, 128, 7, 1073741824, 0, 1910811179, 12, 0, 1676276482, 19, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952566, 7, -128, -128, 127, 0], [128, 128, 0, 0, 0, 0, 0, 0, 1506029519, 14, -75, -128, 127, 0], [76, 75, 20, 2137846660, 1, 1073741824, 0, 0, 1073741824, 18, -75, -128, 127, 2], [78, 128, 0, 0, 0, 0, 0, 0, 1155748011, 7, -97, -128, 127, 0], [97, 75, 20, 1073741824, 0, 1466383090, 5, 0, 1073741824, 18, -97, -128, 127, 1]],
-    10: [[109, 128, 7, 1073741824, 0, 1891479626, 10, 0, 1262643706, 19, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952496, 7, -128, -128, 127, 0], [128, 128, 0, 0, 0, 0, 0, 0, 1232907450, 7, -52, -128, 127, 0], [66, 52, 20, 2045167194, 1, 1073741824, 0, 0, 1073741824, 18, -52, -128, 127, 2], [109, 128, 0, 0, 0, 0, 0, 0, 1230704718, 3, -85, -128, 127, 0], [85, 52, 20, 1073741824, 0, 1888100279, 6, 0, 1073922892, 18, -85, -128, 127, 1]],
-    12: [[125, 128, 7, 1073741824, 0, 2011582656, 10, 0, 1110729536, 19, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952627, 7, -128, -128, 127, 0], [128, 128, 0, 0, 0, 0, 0, 0, 1807052739, 8, -80, -128, 127, 0], [95, 80, 20, 2058552779, 1, 1073741824, 0, 0, 1073741824, 18, -80, -128, 127, 2], [125, 128, 0, 0, 0, 0, 0, 0, 1746634697, 4, -94, -128, 127, 0], [94, 80, 20, 1073741824, 0, 1944326244, 6, 0, 1073741824, 18, -94, -128, 127, 1]],
-    16: [[109, 128, 7, 1073741824, 0, 1958079960, 10, 0, 1263998601, 19, -128, -128, 127, 3], [128, 128, 0, 0, 0, 0, 0, 0, 1077952537, 7, -128, -128, 127, 0], [128, 128, 0, 0, 0, 0, 0, 0, 1272390866, 10, 19, -128, 127, 0], [-2, -19, 20, 2130063916, 1, 1073741824, 0, 0, 1073741824, 18, 19, -128, 127, 2], [109, 128, 0, 0, 0, 0, 0, 0, 1571179762, 6, -98, -128, 127, 0], [98, -19, 20, 1073741824, 0, 1208942821, 5, 0, 1073741824, 18, -98, -128, 127, 1]],
-}
+# The quantized steps of the TFLite reference. A step's parameters: its
+# arithmetic params in the order of SLOT_KEYS (mode 0 MUL, 1 ADD, 2 SUB, 3
+# squared difference).
 SLOT_KEYS = ["oa", "ob", "l1", "m1", "r1", "m2", "r2", "lo", "mo", "ro", "zo", "mn", "mx", "mode"]
 
-def set_slot(slot, p):
-    for f, k in enumerate(SLOT_KEYS):
-        cmd(0x60, p[k], (slot << 4) | f)
+def ref_op(p, a, b):
+    a2 = np.asarray(a, dtype=np.int64) + p["oa"]
+    b2 = np.asarray(b, dtype=np.int64) + p["ob"]
+    big = 1 << 62
+    if p["mode"] == 0:
+        raw = a2 * b2
+    else:
+        qa = requant(a2 << p["l1"], p["m1"], -p["r1"], 0, -big, big)
+        qb = requant(b2 << p["l1"], p["m2"], -p["r2"], 0, -big, big)
+        raw = qa + qb if p["mode"] == 1 else qa - qb
+        if p["mode"] == 3:
+            raw = raw * raw
+    return requant(raw << p["lo"], p["mo"], -p["ro"], p["zo"], p["mn"], p["mx"])
+
+def sat8(v):
+    return np.clip(v, -128, 127)
+
+# The LayerNorms of models/bert_npu.tflite: steps SQD, gain, mean * gain, SUB,
+# x * gain, ADD, and the residual ADD in front.
+REAL_LN = [
+    [[35,-95,7,1073741824,0,1142771151,7,0,1338775719,18,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952646,7,-128,-128,127,0], [-95,128,0,0,0,0,0,0,1662680959,9,3,-128,127,0],
+     [-11,-3,20,1855509947,1,1073741824,0,0,1073741824,18,3,-128,127,2], [35,128,0,0,0,0,0,0,1239495086,6,-58,-128,127,0],
+     [58,-3,20,1073741824,0,1703825642,5,0,1098225501,18,-56,-128,127,1], [35,24,20,1073741824,0,1087348612,1,0,1073741824,18,-35,-128,127,1]],
+    [[54,-11,7,1073741824,0,2020745576,9,0,2129629777,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952482,7,-128,-128,127,0], [-11,128,0,0,0,0,0,0,1715416755,12,-48,-128,127,0],
+     [48,48,20,2075160691,1,1073741824,0,0,1073741824,18,-48,-128,127,2], [54,128,0,0,0,0,0,0,1390209304,7,-85,-128,127,0],
+     [85,48,20,1073741824,0,1637654111,4,0,1073741824,18,-85,-128,127,1], [54,56,20,1073741824,0,1795983735,1,0,1073741824,18,-54,-128,127,1]],
+    [[65,123,7,1073741824,0,1147822450,10,0,1903132531,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952584,7,-128,-128,127,0], [123,128,0,0,0,0,0,0,1513255672,12,-51,-128,127,0],
+     [55,51,20,2102184192,1,1073741824,0,0,1073741824,18,-51,-128,127,2], [65,128,0,0,0,0,0,0,1465043488,6,-82,-128,127,0],
+     [82,51,20,1073741824,0,1111252934,4,0,1073741824,18,-82,-128,127,1], [54,56,20,1073741824,0,1795983735,1,0,1073741824,18,-54,-128,127,1]],
+    [[79,80,7,1073741824,0,1958302465,11,0,1653503502,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952570,7,-128,-128,127,0], [80,128,0,0,0,0,0,0,1208153377,13,-47,-128,127,0],
+     [48,47,20,2123505631,1,1073741824,0,0,1073741824,18,-47,-128,127,2], [79,128,0,0,0,0,0,0,1165862162,7,-94,-128,127,0],
+     [94,47,20,1073741824,0,1889752401,5,0,1073741824,18,-94,-128,127,1], [79,82,20,1073741824,0,1978704909,1,0,1073741824,18,-79,-128,127,1]],
+    [[92,128,7,1073741824,0,2036870726,11,0,1466934561,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952553,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1255093121,11,-9,-128,127,0],
+     [15,9,20,2107285977,1,1073741824,0,0,1073741824,18,-9,-128,127,2], [92,128,0,0,0,0,0,0,1299589697,6,-74,-128,127,0],
+     [74,9,20,1073741824,0,2109083515,6,0,1073741824,18,-74,-128,127,1], [79,82,20,1073741824,0,1978704909,1,0,1073741824,18,-79,-128,127,1]],
+    [[83,128,7,1073741824,0,1400159276,11,0,1590000632,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952529,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1967541536,14,-60,-128,127,0],
+     [61,60,20,2133243549,1,1073741824,0,0,1073741824,18,-60,-128,127,2], [83,128,0,0,0,0,0,0,1145367148,7,-95,-128,127,0],
+     [95,60,20,1073741824,0,1630152561,5,0,1073741824,18,-95,-128,127,1], [83,74,20,1073741824,0,1992374314,1,0,1073741824,18,-83,-128,127,1]],
+    [[95,128,7,1073741824,0,1561448870,11,0,1424913318,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952557,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1632731587,12,-19,-128,127,0],
+     [25,19,20,2120245958,1,1073741824,0,0,1073741824,18,-19,-128,127,2], [95,128,0,0,0,0,0,0,1998402585,7,-75,-128,127,0],
+     [75,19,20,1073741824,0,1911155198,6,0,1074922227,18,-76,-128,127,1], [83,74,20,1073741824,0,1992374314,1,0,1073741824,18,-83,-128,127,1]],
+    [[78,128,7,1073741824,0,1910811179,12,0,1676276482,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952566,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1506029519,14,-75,-128,127,0],
+     [76,75,20,2137846660,1,1073741824,0,0,1073741824,18,-75,-128,127,2], [78,128,0,0,0,0,0,0,1155748011,7,-97,-128,127,0],
+     [97,75,20,1073741824,0,1466383090,5,0,1073741824,18,-97,-128,127,1], [78,76,20,1073741824,0,2136321536,1,0,1073741824,18,-78,-128,127,1]],
+    [[97,128,7,1073741824,0,2109015149,11,0,1403346894,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952604,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1157972107,11,12,-128,127,0],
+     [-5,-12,20,2110301432,1,1073741824,0,0,1073741824,18,12,-128,127,2], [97,128,0,0,0,0,0,0,1197056181,6,-72,-128,127,0],
+     [72,-12,20,1073741824,0,1090099495,5,0,1077898330,18,-73,-128,127,1], [78,76,20,1073741824,0,2136321536,1,0,1073741824,18,-78,-128,127,1]],
+    [[75,-127,7,1073741824,0,1238575170,11,0,1717691823,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952621,7,-128,-128,127,0], [-127,128,0,0,0,0,0,0,2051053382,14,-64,-128,127,0],
+     [63,64,20,2122059132,1,1073741824,0,0,1073741824,18,-64,-128,127,2], [75,128,0,0,0,0,0,0,1160134159,7,-94,-128,127,0],
+     [94,64,20,1073741824,0,1401146724,5,0,1073741824,18,-94,-128,127,1], [75,73,20,2130126378,1,1073741824,0,0,1082491177,18,-75,-128,127,1]],
+    [[109,128,7,1073741824,0,1891479626,10,0,1262643706,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952496,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1232907450,7,-52,-128,127,0],
+     [66,52,20,2045167194,1,1073741824,0,0,1073741824,18,-52,-128,127,2], [109,128,0,0,0,0,0,0,1230704718,3,-85,-128,127,0],
+     [85,52,20,1073741824,0,1888100279,6,0,1073922892,18,-85,-128,127,1], [75,73,20,2130126378,1,1073741824,0,0,1082491177,18,-75,-128,127,1]],
+    [[85,128,7,1073741824,0,1260607393,11,0,1555333191,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952660,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1666189882,13,-77,-128,127,0],
+     [79,77,20,2141359012,1,1073741824,0,0,1073741824,18,-77,-128,127,2], [85,128,0,0,0,0,0,0,1274331809,7,-105,-128,127,0],
+     [105,77,20,1073741824,0,1928270141,6,0,1073741824,18,-105,-128,127,1], [85,85,20,2079698716,1,1073741824,0,0,1108738968,18,-85,-128,127,1]],
+    [[125,128,7,1073741824,0,2011582656,10,0,1110729536,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952627,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1807052739,8,-80,-128,127,0],
+     [95,80,20,2058552779,1,1073741824,0,0,1073741824,18,-80,-128,127,2], [125,128,0,0,0,0,0,0,1746634697,4,-94,-128,127,0],
+     [94,80,20,1073741824,0,1944326244,6,0,1073741824,18,-94,-128,127,1], [85,85,20,2079698716,1,1073741824,0,0,1108738968,18,-85,-128,127,1]],
+    [[95,128,7,1073741824,0,1467363703,11,0,1422908530,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952644,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1116723162,12,-95,-128,127,0],
+     [97,95,20,1073741824,0,2107602301,1,0,1094059827,18,-95,-128,127,2], [95,128,0,0,0,0,0,0,1209705095,7,-116,-128,127,0],
+     [116,95,20,1073741824,0,1589541086,6,0,1074308741,18,-116,-128,127,1], [95,94,20,2129120108,1,1073741824,0,0,1083002786,18,-95,-128,127,1]],
+    [[123,128,7,1073741824,0,1937224574,10,0,1129093997,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952571,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1913205527,10,-14,-128,127,0],
+     [19,14,20,1073741824,0,2133068911,1,0,1080997898,18,-14,-128,127,2], [123,128,0,0,0,0,0,0,1877380514,5,-107,-128,127,0],
+     [107,14,20,1073741824,0,1900949801,5,0,1076961893,18,-108,-128,127,1], [95,94,20,2129120108,1,1073741824,0,0,1083002786,18,-95,-128,127,1]],
+    [[108,128,7,1073741824,0,1507978231,10,0,1274898489,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952523,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1378286475,11,-47,-128,127,0],
+     [55,47,20,1073741824,0,2145945242,1,0,1074511579,18,-47,-128,127,2], [108,128,0,0,0,0,0,0,1100805445,6,-110,-128,127,0],
+     [110,47,20,1073741824,0,1204387243,5,0,1074120903,18,-110,-128,127,1], [108,108,20,2073386877,1,1073741824,0,0,1112114210,18,-108,-128,127,1]],
+    [[109,128,7,1073741824,0,1958079960,10,0,1263998601,19,-128,-128,127,3], [128,128,0,0,0,0,0,0,1077952537,7,-128,-128,127,0], [128,128,0,0,0,0,0,0,1272390866,10,19,-128,127,0],
+     [-2,-19,20,2130063916,1,1073741824,0,0,1073741824,18,19,-128,127,2], [109,128,0,0,0,0,0,0,1571179762,6,-98,-128,127,0],
+     [98,-19,20,1073741824,0,1208942821,5,0,1073741824,18,-98,-128,127,1], [108,108,20,2073386877,1,1073741824,0,0,1112114210,18,-108,-128,127,1]],
+]
 
 def first_reaching(f, lo, hi, values):
     # per v: the smallest z in [lo, hi] with f(z) >= v, else hi + 1
@@ -590,7 +569,7 @@ M_TRIES = [0, 1, -1, 2, -2, 3, -3]
 NONE = 1 << 62
 
 def solve_mul(p):
-    """(m, C, s - 27) of unit M for one MUL slot, or None."""
+    """(m, C, s - 27) of unit M for one MUL step, or None."""
     a = (-128 + p["oa"], 127 + p["oa"]); b = (-128 + p["ob"], 127 + p["ob"])
     ends = [x * y for x in a for y in b]
     lo, hi = min(ends), max(ends)
@@ -610,66 +589,204 @@ def solve_mul(p):
         return m, pos, s - 27
     return None
 
-def solve_square(p):
-    """(m, C, s - 40, sb[256]) of the Q lanes for the squared-difference slot, or None."""
-    sb = [mbqm((mean + p["ob"]) * 128, p["m2"], -p["r2"]) for mean in range(-128, 128)]
-    if min(sb) < -16320 or max(sb) > 16320: return None
-    dmax = max((127 + p["oa"]) * 64 - min(sb), max(sb) - (-128 + p["oa"]) * 64)
-    f = lambda d: min(255, mbqm(d * d, p["mo"], -p["ro"]))
-    values = range(1, 256)
-    first = first_reaching(f, 0, dmax, values)
-    s = p["ro"] + 24
-    for step in M_TRIES:
-        m = ((p["mo"] + 64) >> 7) + step
-        if m >= 1 << 24: continue
-        r = bound_c(lambda d: d * d * m, 0, dmax, values, first, s, 0, (1 << 47) - 1)
-        if not r: continue
-        return m, r[0] + (r[1] - r[0]) // 2, s - 40, sb
+INT8 = np.arange(-128, 128, dtype=np.int64)
+
+def solve_lin(p, unit_a=False):
+    """(ma, mb, C) with sat8((a * ma + b * mb + C) >>> 23) == the ADD or SUB
+    step p over all 65536 pairs, or None; unit_a: ma = 2^23 (unit L)."""
+    F = ref_op(p, INT8[:, None], INT8[None, :])
+    o = p["mo"] / 2**31 * 2.0 ** (p["lo"] - p["ro"] + p["l1"])
+    ma0 = round(p["m1"] / 2**31 / 2**p["r1"] * o * 2**23)
+    mb0 = round(p["m2"] / 2**31 / 2**p["r2"] * o * 2**23) * (-1 if p["mode"] == 2 else 1)
+    for da, db in [(x, y) for x in M_TRIES[:5] for y in M_TRIES[:5]]:
+        ma, mb = ma0 + da, mb0 + db
+        if unit_a:
+            ma = 1 << 23
+        if not (-(1 << 24) <= ma < 1 << 24 and -(1 << 24) <= mb < 1 << 24): continue
+        z = INT8[:, None] * ma + INT8[None, :] * mb
+        cl = np.where(F > -128, (F << 23) - z, -NONE).max()
+        ch = np.where(F < 127, ((F + 1) << 23) - 1 - z, NONE).min()
+        if cl <= ch:
+            c = int(ch if cl == -NONE else cl if ch == NONE else cl + (ch - cl) // 2)
+            return ma, mb, c
     return None
 
-def solve_fast(P):
-    q, m2, m4 = solve_square(P[0]), solve_mul(P[2]), solve_mul(P[4])
-    return (q, m2, m4) if q and m2 and m4 else None
+def sqd_entries(f):
+    """Table 12 from f(d), d = 0 .. 2^14 - 1 (non-decreasing), or None."""
+    out = []
+    for i in range(1024):
+        w = f[16 * i:16 * i + 16]
+        v0 = int(w[0])
+        if int(w[15]) > v0 + 1: return None
+        t = int(np.argmax(w > v0)) if w[15] > v0 else 0
+        out.append(v0 << 4 | t)
+    return out
 
-def rand_fast_slots():
-    """Random EW slots 0..5 the fast path can take (the MUL / SQD shapes, any zero points)."""
+def solve_sqd(p):
+    """(table 11, table 12) of unit Q for the squared-difference step, or None."""
+    if p["l1"] != 7 or p["m1"] != 1 << 30 or p["r1"] != 0 or p["zo"] != -128: return None
+    sb = requant((INT8 + p["ob"]) << 7, p["m2"], -p["r2"], 0, -NONE, NONE)
+    off = 64 * p["oa"] - sb
+    if off.min() < -32768 or off.max() > 32767: return None
+    d = np.arange((1 << 14) + 1, dtype=np.int64)
+    f = requant(d * d, p["mo"], -p["ro"], 0, 0, 255)
+    assert (np.diff(f) >= 0).all()
+    dmax = max(int((64 * (127 + p["oa"]) - sb).max()), int((sb - 64 * (-128 + p["oa"])).max()))
+    if dmax >= 1 << 14 and f[1 << 14] != 255: return None
+    t = sqd_entries(f[:1 << 14])
+    return ([int(v) for v in off], t) if t else None
+
+class Cst:
+    """Constants of one LayerNorm with its residual ADD: the hardware tables
+    (t10: {index: value}, t11: 256 offsets, t12: 1024 entries) and the steps
+    they stand for, on numpy arrays."""
+
+def table10(m, a, l):
+    # m: (m, C, sel, oa, ob) of the M sets; a: (ma, mb, C) of SUB, ADD; l: (mb, C)
+    bad = int(os.environ.get("GEN_BAD_C", "0"))     # mutation: every C off by bad units
+    t = {}
+    for k, (mk, c, sel, oa, ob) in enumerate(m):
+        c += bad << (sel + 19)
+        t[k] = mk
+        t[3 + 2 * k], t[4 + 2 * k] = c & 0xFFFFFFFF, (c >> 32) & 0xFFFF
+        t[9 + k] = ((c - (1 << 24)) >> 24) & 0xFFFF
+        t[12 + k] = (ob & 0x3FF) << 16 | (oa & 0x3FF)
+    t[15] = sum(x[2] << (4 * k) for k, x in enumerate(m))
+    for k, (ma, mb, c) in enumerate(a):
+        c += bad << 16
+        t[16 + 4 * k], t[17 + 4 * k] = ma & 0x1FFFFFF, mb & 0x1FFFFFF
+        t[18 + 4 * k], t[19 + 4 * k] = c & 0xFFFFFFFF, (c >> 32) & 0xFF
+    mb, c = l
+    c += bad << 16
+    t[24], t[25], t[26] = mb & 0x1FFFFFF, c & 0xFFFFFFFF, (c >> 32) & 0xFF
+    return t
+
+def proven_cst(P):
+    """Constants of seven steps as software derives them, or None."""
+    q = solve_sqd(P[0])
+    m = [solve_mul(P[k]) for k in (2, 4, 1)] if q else [None]
+    if not all(m): return None
+    a = [solve_lin(P[3]), solve_lin(P[5])]
+    l = solve_lin(P[6], unit_a=True)
+    if not (all(a) and l): return None
+    c = Cst()
+    c.t10 = table10([(*mk, P[k]["oa"], P[k]["ob"]) for mk, k in zip(m, (2, 4, 1))], a, l[1:])
+    c.t11, c.t12 = q
+    c.res = lambda a, b: ref_op(P[6], a, b)
+    c.sqd = lambda x, mean: ref_op(P[0], x, mean)
+    c.gain = lambda iv, g: ref_op(P[1], iv, g)
+    c.offset = lambda beta, mean, g: ref_op(P[3], beta, ref_op(P[2], mean, g))
+    c.out = lambda x, g, off: ref_op(P[5], ref_op(P[4], x, g), off)
+    return c
+
+real_cache = {}
+
+def real_cst(k):
+    if k not in real_cache:
+        real_cache[k] = proven_cst([dict(zip(SLOT_KEYS, v)) for v in REAL_LN[k]])
+        assert real_cache[k], f"LayerNorm {k} not proven"
+    return real_cache[k]
+
+def rand_cst():
+    """Constants of random steps of the model's shapes (any zero points) that can be proven."""
     z = lambda: int(rng.integers(-127, 129))
     zo = lambda: int(rng.integers(-128, 128))
     om = lambda: int(rng.integers(1 << 30, (1 << 31) - 1))
     base = dict(l1=0, m1=0, r1=0, m2=0, r2=0, lo=0, mn=-128, mx=127)
     mul = lambda ro: dict(base, oa=z(), ob=z(), mo=om(), ro=ro, zo=zo(), mode=0)
-    add = lambda mode: dict(base, oa=z(), ob=z(), l1=20, m1=om(), r1=int(rng.integers(0, 6)), m2=om(),
-                            r2=int(rng.integers(0, 6)), mo=om(), ro=int(rng.integers(17, 20)), zo=zo(), mode=mode)
+    add = lambda mode: dict(base, oa=z(), ob=z(), l1=20, m1=om(), r1=int(rng.integers(0, 3)), m2=om(),
+                            r2=int(rng.integers(0, 3)), mo=om(), ro=int(rng.integers(18, 20)), zo=zo(), mode=mode)
     while True:
-        P = [dict(base, oa=z(), ob=z(), l1=7, m1=1 << 30, m2=om(), r2=int(rng.integers(1, 12)), mo=om(),
-                  ro=int(rng.integers(16, 24)), zo=-128, mode=3),
-             mul(int(rng.integers(6, 9))), mul(int(rng.integers(3, 19))), add(2),
-             mul(int(rng.integers(3, 19))), add(1)]
-        if solve_fast(P): return P
+        res = add(1)
+        res["r1"] = 0
+        res["m1"] = 1 << 30
+        res["mo"] = 1 << 30
+        res["ro"] = 18
+        res["r2"] = 0
+        P = [dict(base, oa=z(), ob=z(), l1=7, m1=1 << 30, m2=om(), r2=int(rng.integers(0, 8)), mo=om(),
+                  ro=int(rng.integers(18, 21)), zo=-128, mode=3),
+             mul(int(rng.integers(6, 9))), mul(int(rng.integers(6, 9))), add(2),
+             mul(int(rng.integers(3, 19))), add(1), res]
+        c = proven_cst(P)
+        if c: return c
+
+# Q's cases over all raw jobs: |d| >= 2^14, t = 0, |d|[3:0] below / at / above t
+q_cases = np.zeros(5, dtype=np.int64)
+
+def raw_cst():
+    """Arbitrary hardware constants; the expected rows follow the hardware's formulas."""
+    u = lambda lo, hi, n=None: rng.integers(lo, hi, size=n)
+    m = []
+    for k in range(3):
+        sel = int(u(0, 5))
+        c = int(u(-(1 << (31 + sel)), 1 << (31 + sel)))
+        m.append((int(u(1 << 22, 1 << 24)), c, sel, int(u(-127, 129)), int(u(-127, 129))))
+    lin = lambda: (int(u(-(1 << 24), 1 << 24)), int(u(-(1 << 24), 1 << 24)), int(u(-(1 << 31), 1 << 31)))
+    a = [lin(), lin()]
+    l = lin()[1:]
+    c = Cst()
+    c.t10 = table10(m, a, l)
+    c.t11 = [int(v) for v in u(-32768, 32768, 256)]
+    v0 = u(0, 255, 1024)
+    t = u(0, 16, 1024)
+    top = rng.random(1024) < 0.05
+    v0[top], t[top] = 255, 0
+    c.t12 = [int(v) for v in (v0 << 4 | t)]
+    off = np.array(c.t11, dtype=np.int64)
+    ent = np.array(c.t12, dtype=np.int64)
+
+    def m_mul(k, x, y):
+        mk, cc, sel, oa, ob = m[k]
+        p = (np.asarray(x) + oa) * (np.asarray(y) + ob)
+        pos = cc & ((1 << 48) - 1)
+        neg = (pos & ~(0xFFFF << 24)) | ((((cc - (1 << 24)) >> 24) & 0xFFFF) << 24)
+        sgn = lambda v: v - (1 << 48) if v >> 47 else v
+        return sat8((p * mk + np.where(p < 0, sgn(neg), sgn(pos))) >> (27 + sel))
+
+    def lin_op(k, x, y):
+        ma, mb, cc = a[k]
+        return sat8((np.asarray(x) * ma + np.asarray(y) * mb + cc) >> 23)
+
+    def sqd(x, mean):
+        d = 64 * np.asarray(x) + off[int(mean) + 128]
+        mag = np.abs(d)
+        e = ent[np.minimum(mag >> 4, 1023)]
+        t_, low = e & 15, mag & 15
+        over = mag >= 1 << 14
+        for i, hit in enumerate((over, ~over & (t_ == 0), ~over & (t_ != 0) & (low < t_),
+                                 ~over & (t_ != 0) & (low == t_), ~over & (low > t_) & (t_ != 0))):
+            q_cases[i] += int(np.sum(hit))
+        return np.where(over, 255, (e >> 4) + ((t_ != 0) & (low >= t_))) - 128
+
+    c.res = lambda x, y: sat8((np.asarray(x) * (1 << 23) + np.asarray(y) * l[0] + l[1]) >> 23)
+    c.sqd = sqd
+    c.gain = lambda iv, g: m_mul(2, iv, g)
+    c.offset = lambda beta, mean, g: lin_op(0, beta, m_mul(0, mean, g))
+    c.out = lambda x, g, off_: lin_op(1, m_mul(1, x, g), off_)
+    return c
+
+def get_cst(which_):
+    return rand_cst() if which_ == "rand" else raw_cst() if which_ == "raw" else real_cst(which_)
+
+tables = {}     # what the tables hold: (table, index) -> value
 
 def table_wr(sel, i, v):
-    cmd(0x60, v, (1 << 31) | (sel << 16) | i)
+    if tables.get((sel, i)) != v:
+        tables[sel, i] = v
+        cmd(0x60, v, (1 << 31) | (sel << 16) | i)
 
-def fast_tables(P):
-    """Tables 10 and 11 for slots P, turning the fast path on."""
-    (mq, cq, selq, sb), *ms = solve_fast(P)
-    bad = int(os.environ.get("GEN_BAD_C", "0"))     # mutation: every C off by bad * 2^(s - 8)
+def cst_tables(c):
+    for i, v in c.t10.items():
+        table_wr(10, i, v)
     for i in range(128):
-        table_wr(11, i, (sb[2 * i] & 0xFFFF) | (sb[2 * i + 1] & 0xFFFF) << 16)
-    reg = [0] * 15
-    for k, (m, c, sel) in enumerate(ms):
-        c += bad << (sel + 19)
-        reg[k] = m
-        reg[2 + 2 * k], reg[3 + 2 * k] = c & 0xFFFFFFFF, (c >> 32) & 0xFFFF
-        reg[6 + k] = ((c - (1 << 24)) >> 24) & 0xFFFF
-        p = P[2 + 2 * k]
-        reg[8 + k] = (p["ob"] & 0x3FF) << 16 | (p["oa"] & 0x3FF)
-    cq += bad << (selq + 32)
-    reg[10] = ms[0][2] | ms[1][2] << 4
-    reg[11], reg[12], reg[13] = mq, cq & 0xFFFFFFFF, cq >> 32
-    reg[14] = selq << 16 | (P[0]["oa"] & 0x3FF)
-    for i, v in enumerate(reg): table_wr(10, i, v)
-    table_wr(10, 15, 1)
+        table_wr(11, i, (c.t11[2 * i] & 0xFFFF) | (c.t11[2 * i + 1] & 0xFFFF) << 16)
+    for i in range(512):
+        table_wr(12, i, c.t12[2 * i] | c.t12[2 * i + 1] << 16)
+
+def res_tables(mb, c):
+    table_wr(10, 24, mb & 0x1FFFFFF)
+    table_wr(10, 25, c & 0xFFFFFFFF)
+    table_wr(10, 26, (c >> 32) & 0xFF)
 
 def perm_rows(reps, nx=512):
     # row r: a permutation of base row reps[r] (same mean and variance, so the
@@ -712,22 +829,57 @@ def ffx_over(name, X):
     ffx_ffn2(name, Y, zp, rng.integers(-128, 128, size=(2048, 32)), rng.integers(-20000, 20000, size=32),
              -3, *quantize_multiplier(0.004 / math.sqrt(n)), -5)
 
-def ln_test(name, rows, ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, reps=None, W=128, fast=None,
-            sat=False, small=False, sharp=True):
+def add_test(name, rows, words, astr=None, bstr=None, ostr=None, cst="raw", skew=0, gather=0, fwd_n=0,
+             small=False, A=None, B=None):
+    # ADD job: out[r] = L(A[r], B[r]) (astr 0: one A row; gather: A rows picked
+    # through the offset table), constants of LayerNorm cst or raw (mb, C)
+    nb = 4 * words
+    astr = nb if astr is None else astr
+    bstr = nb if bstr is None else bstr
+    ostr = nb if ostr is None else ostr
+    if isinstance(cst, tuple):
+        mb, c = cst
+    elif cst == "raw":
+        mb, c = int(rng.integers(-(1 << 24), 1 << 24)), int(rng.integers(-(1 << 30), 1 << 30))
+    if cst == "raw" or isinstance(cst, tuple):
+        res_tables(mb, c)
+        res = lambda a, b: sat8((a * (1 << 23) + b * mb + c) >> 23)
+    else:
+        k = get_cst(cst)
+        cst_tables(k)
+        res = k.res
+    na = gather if gather else 1 if astr == 0 else rows
+    if A is None:
+        A = rng.integers(-128, 128, size=(na, max(astr, nb)), dtype=np.int64)
+        B = rng.integers(-128, 128, size=(rows, max(bstr, nb)), dtype=np.int64)
+    aa = alloc(A.size); mem[aa:aa + A.size] = A.astype(np.int8).view(np.uint8).ravel()
+    ba = alloc(B.size); mem[ba:ba + B.size] = B.astype(np.int8).view(np.uint8).ravel()
+    ids = [int(v) for v in rng.integers(0, gather, size=rows)] if gather else None
+    if gather:
+        for r, ix in enumerate(ids): table_wr(9, r, ix * A.shape[1])
+    arow = lambda r: ids[r] if gather else 0 if astr == 0 else r
+    exp = np.array([res(A[arow(r), :nb], B[r, :nb]) for r in range(rows)], dtype=np.int64)
+    oa = alloc(rows * ostr + 16, skew=skew)
+    row_cfg(oa, 0xFFFF if gather else astr, bstr, ostr, rows, words, fwd=fwd_n > 0 or small, small=small)
+    cmd(0x18, BASE + aa, BASE + ba)
+    if fwd_n:
+        fwd_gemm(name + "_fwd_gemm", exp, fwd_n)
+    checks.append((oa, exp, ostr, name))
+    if small:
+        ffx_over(name + "_ffx", exp)
+    cmd(0x40, 0, 0)
+
+def ln_test(name, rows, cst="rand", ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, reps=None, W=128,
+            sat=False, small=False, sharp=True, twice=False):
     # gather: A rows picked from a table of `gather` rows through the offset table (a_stride 0xFFFF)
-    # fuse: ADD+LN job, LN of slot 6 = ADD(A[r], B[r]) (A rows astr apart, 0 = broadcast)
-    # fast: None (the plain pass sequence), a LayerNorm of REAL_LN, or "rand"
-    # sharp (fast jobs): variance thresholds at each row's sum2 and sum2 + 1, so
-    # an error of one in sum2 shows; else few inverse values, so rows share gains
+    # fuse: ADD+LN job, LN of L(A[r], B[r]) (A rows astr apart, 0 = broadcast)
+    # cst: a LayerNorm of REAL_LN, "rand" (random proven) or "raw" (arbitrary)
+    # sharp: variance thresholds at each row's sum2 and sum2 + 1, so an error of
+    # one in sum2 shows; else few inverse values, so rows share gains
+    # twice: queue the job a second time (other output rows) behind the first
     nb = 4 * W
     astr = nb if astr is None else astr
-    if fast is None:
-        P = [make_slot(0, 3), make_slot(1, 0), make_slot(2, 0), make_slot(3, 2), make_slot(4, 0), make_slot(5, 1)]
-    else:
-        P = rand_fast_slots() if fast == "rand" else [dict(zip(SLOT_KEYS, v)) for v in REAL_LN[fast]]
-        for i, p in enumerate(P): set_slot(i, p)
-    if fuse:
-        P6 = make_slot(6, 1)
+    k = get_cst(cst)
     def mk_mean():
         sc = float(10 ** rng.uniform(-0.5, 0.5)); zi = int(rng.integers(-20, 20)); zo = int(rng.integers(-20, 20))
         def f(sm):
@@ -758,7 +910,7 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, 
             A, B = sat_rows(len(A), nb), sat_rows(rows, nb)
         elif reps:                   # constant broadcast A: ADD(A, B) keeps B's permutations
             assert astr == 0 and not gather and len(reps) == rows
-            A[:] = min(max(-int(P6["oa"]), -128), 127)   # a + oa = 0 where possible: less saturation
+            A[:] = 0
             B = perm_rows(reps, nb)
         elif rows >= 4:              # repeated rows: the row unit reuses gain and offset
             B[2] = B[1]
@@ -766,8 +918,7 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, 
         aa = alloc(A.size); mem[aa:aa + A.size] = A.astype(np.int8).view(np.uint8).ravel()
         ba = alloc(B.size); mem[ba:ba + B.size] = B.astype(np.int8).view(np.uint8).ravel()
         arow = lambda r: ids[r] if gather else 0 if astr == 0 else r
-        X = np.array([[ew_ref(P6, int(A[arow(r), i]), int(B[r, i])) for i in range(nb)]
-                      for r in range(rows)], dtype=np.int64)
+        X = np.array([k.res(A[arow(r)], B[r]) for r in range(rows)], dtype=np.int64)
         if gather:
             for r, ix in enumerate(ids): table_wr(9, r, ix * nb)
     else:
@@ -783,23 +934,12 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, 
             X[3] = np.clip(X[1] + 3, -128, 127)
         xa = alloc(X.size); mem[xa:xa + X.size] = X.astype(np.int8).view(np.uint8).ravel()
     mthr, vthr = thresholds(meanf), thresholds(varf)
-    memo = [{} for _ in range(6)]
-    def ref(k, a, b):
-        v = memo[k].get((a, b))
-        if v is None:
-            v = memo[k][a, b] = ew_ref(P[k], a, b)
-        return v
-    sharp = sharp and fast is not None
+    means = [meanf(int(X[r].sum())) for r in range(rows)]
+    sums = [int(np.sum(k.sqd(X[r], means[r]))) for r in range(rows)]
     if sharp:
-        sums = set()
-        for r in range(rows):
-            x = [int(v) for v in X[r]]
-            mean = meanf(sum(x))
-            sums.add(sum(ref(0, xi, mean) for xi in x))
-        edges = sorted({e for sm in sums for e in (sm, sm + 1)})[:255]
+        edges = sorted({e for sm in set(sums) for e in (sm, sm + 1)})[:255]
         vthr = [-131072] + edges + [131071] * (255 - len(edges))
         varf = lambda sm: max(i for i in range(256) if vthr[i] <= sm) - 128
-    if fast is None or sharp:
         inv = [int(x) for x in rng.integers(-128, 128, size=256)]
     else:   # few values: rows of different means often share the gain
         inv = [int(x) for x in rng.choice(rng.integers(-128, 128, size=3), size=256)]
@@ -813,32 +953,28 @@ def ln_test(name, rows, ostr_extra=0, fuse=False, astr=None, gather=0, fwd_n=0, 
         return [int(b[4*i]) | int(b[4*i+1]) << 8 | int(b[4*i+2]) << 16 | int(b[4*i+3]) << 24 for i in range(len(b) // 4)]
     for i, w in enumerate(words_of(gamma)): table_wr(4, i, w)
     for i, w in enumerate(words_of(beta)): table_wr(5, i, w)
-    if fast is None:
-        table_wr(10, 15, 0)
-    else:
-        fast_tables(P)
+    cst_tables(k)
     ostr = nb + ostr_extra
-    oa = alloc(rows * ostr)
     exp = np.zeros((rows, nb), dtype=np.int64)
     for r in range(rows):
-        x = [int(v) for v in X[r]]
-        mean = meanf(sum(x))
-        var = varf(sum(ref(0, xi, mean) for xi in x))
-        if os.environ.get("GEN_DEBUG"): print(name, r, "mean", mean, "var", var, "x", min(x), max(x))
-        iv = inv[var + 128]
-        for i in range(nb):
-            g = ref(1, iv, int(gamma[i]))
-            off = ref(3, int(beta[i]), ref(2, mean, g))
-            exp[r, i] = ref(5, ref(4, x[i], g), off)
-    if fuse:
-        row_cfg(oa, 0xFFFF if gather else astr, nb, ostr, rows, W, 6, fwd=fwd_n > 0 or small, small=small)
-        cmd(0x1B, BASE + aa, BASE + ba)
-    else:
-        row_cfg(oa, nb, 0, ostr, rows, W, 0, fwd=fwd_n > 0 or small, small=small)
-        cmd(0x19, BASE + xa, 0)
+        var = varf(sums[r])
+        if os.environ.get("GEN_DEBUG"): print(name, r, "mean", means[r], "var", var, "x", X[r].min(), X[r].max())
+        g = k.gain(inv[var + 128], gamma)
+        exp[r] = k.out(X[r], g, k.offset(beta, means[r], g))
+    outs = []
+    for n in range(2 if twice else 1):
+        oa = alloc(rows * ostr)
+        if fuse:
+            row_cfg(oa, 0xFFFF if gather else astr, nb, ostr, rows, W, fwd=fwd_n > 0 or small, small=small)
+            cmd(0x1B, BASE + aa, BASE + ba)
+        else:
+            row_cfg(oa, nb, 0, ostr, rows, W, fwd=fwd_n > 0 or small, small=small)
+            cmd(0x19, BASE + xa, 0)
+        outs.append(oa)
     if fwd_n:
         fwd_gemm(name + "_fwd_gemm", exp, fwd_n)
-    checks.append((oa, exp, ostr, name))
+    for n, oa in enumerate(outs):
+        checks.append((oa, exp, ostr, name + "'" * n))
     if small:
         ffx_over(name + "_ffx", exp)
     cmd(0x40, 0, 0)
@@ -924,41 +1060,6 @@ if which in ("all", "smx"):
     smx_test("smx_len2_mono", 3, 2, 4, 4, iskew=1, mono=True)
     smx_test("smx_len3_mono", 4, 3, 5, 7, iskew=2, oskew=1, mono=True)
 
-if which in ("all", "row", "netlist"):
-    ew_row_test("ewrow_add", 5, 128, 512, 516, 512)
-    ew_row_test("ewrow_sub_short", 3, 20, 80, 96, 84, mode=2, skew=4)
-    ln_test("ln", 6, ostr_extra=32)
-    ln_test("addln", 5, fuse=True)
-    ln_test("addln_bcast", 4, ostr_extra=64, fuse=True, astr=0)
-    ln_test("addln_gather", 7, fuse=True, gather=11)
-if which in ("all", "row", "netlist", "fwd"):
-    ln_test("ln_fwd", 5, fwd_n=16)
-    ln_test("addln_fwd", 37, fuse=True, fwd_n=40)
-if which in ("all", "row", "lncache", "netlist"):
-    ln_test("ln_cache", len(CACHE_REPS), reps=CACHE_REPS)
-    ln_test("addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24)
-
-def requant(acc, mult, shift, zp, amin=-128, amax=127):
-    # mbqm over an int64 array (acc fits in int32)
-    ab = (acc.astype(np.int64) << max(shift, 0)) * mult
-    x = ab + np.where(ab >= 0, 1 << 30, 1 - (1 << 30))
-    q = np.where(x >= 0, x >> 31, -((-x) >> 31))
-    rs = max(-shift, 0)
-    mask = (1 << rs) - 1
-    q = (q >> rs) + ((q & mask) > ((mask >> 1) + (q < 0)))
-    return np.clip(q + zp, amin, amax)
-
-def put(a, **kw):
-    b = np.ascontiguousarray(a).astype(np.int8).view(np.uint8).ravel()
-    at = alloc(b.size, **kw)
-    mem[at:at + b.size] = b
-    return at
-
-def put32(a):
-    at = alloc(4 * a.size)
-    mem[at:at + 4 * a.size] = a.astype(np.int32).view(np.uint8)
-    return at
-
 def ffx_x1(T, K1, zp, p_dead, last_only):
     # FFN1 input: per group of 16 rows each column is all zp (probability
     # p_dead) or mostly random. With more than one group, group 1 is all zp;
@@ -1011,14 +1112,12 @@ def ffx_ffn1(T, K1, zp, alive, p_dead, sat=False, last_only=False, one_src=False
     W1 = np.zeros((N1, K1), dtype=np.int64)
     W1[np.arange(N1), src] = gain
     Y = np.clip((X1[:, src] + (-zp)) * gain + B1 + zp, -128, 127)
-    ident = [0, 0, 0, 0, 0, 0, 0, 1, 1 << 30, 0, 0, -128, 127, 0]   # MUL slot: a * 1
-    for f, v in enumerate(ident):
-        cmd(0x60, v, f)
+    res_tables(1 << 23, 0)                     # a + b
     aa = put(X1)
-    one = put(np.ones((T, K1), dtype=np.int64))
+    zero = put(np.zeros((T, K1), dtype=np.int64))
     la = alloc(T * K1)
-    row_cfg(la, K1, K1, K1, T, K1 // 4, 0, fwd=True, small=True)
-    cmd(0x18, BASE + aa, BASE + one)
+    row_cfg(la, K1, K1, K1, T, K1 // 4, fwd=True, small=True)
+    cmd(0x18, BASE + aa, BASE + zero)
     w1 = put(W1)
     cmd(0x00, 0x13, 15)                      # record, clear, ffx
     gemm(T, K1, N1, 0, K1, w1, K1, False, put32(B1), ffn1_at, N1, -zp, 0, 1 << 30, 1, zp, -128, 127, xload=False, wait=False)
@@ -1029,13 +1128,13 @@ def ffx_ffn2(name, Y, zp, W2, B2, woff, mult, shift, zp2):
     """FFN2 over the ffx result: K = 2048, rows of W kept at their own k."""
     T, N2 = Y.shape[0], W2.shape[1]
     wb = put(blocked(W2), align=16)
-    pad = np.zeros((N2 + 15) // 16 * 16, dtype=np.int64)
+    pad = np.zeros(padded(N2), dtype=np.int64)
     pad[:N2] = B2
     oa = alloc(T * N2 + 8)
     Z = requant((Y - zp) @ (W2 + woff) + B2, mult, shift, zp2)
     cmd(0x00, 0x2C | (2048 << 16), 15)       # apply, group skip, full
-    gemm(T, 2048, N2, 0, 2048, wb, 16, True, put32(pad), oa, N2, -zp, woff, mult, shift, zp2, -128, 127,
-         xload=False, blk=2048 * 16)
+    gemm(T, 2048, N2, 0, 2048, wb, COLS, True, put32(pad), oa, N2, -zp, woff, mult, shift, zp2, -128, 127,
+         xload=False, blk=2048 * COLS)
     cmd(0x00, 0, 15)
     cmd(0x40, 0, 0)
     checks.append((oa, Z, N2, f"{name}(kept={int((Y != zp).any(axis=0).sum())})"))
@@ -1070,7 +1169,7 @@ def ffx_then_load(T):
     D = rng.integers(-128, 128, size=(T, 32), dtype=np.int64)
     cmd(0x10, BASE + put(D), (T << 16) | 32)
     cmd(0x00, 0, 15)
-    W = rng.integers(-128, 128, size=(32, 32), dtype=np.int64)
+    W = rng.integers(-128, 128, size=(48, 32), dtype=np.int64)
     wa = put(W)
     oa = alloc(T * 16 + 8)
     mult, shift = quantize_multiplier(0.001)
@@ -1107,50 +1206,84 @@ if which in ("ffx_net", "netlist"):
     ffx_chain("ffx_1", 1, zp=3, kept=0.05)
     gs_test("after_gs", 20, 61, 16, 7)
 
+if which in ("all", "row", "ew", "netlist"):
+    add_test("add", 5, 128, 512, 516, 512)
+    add_test("add_short", 3, 20, 96, 80, 84, skew=4)
+    add_test("add_identity", 3, 2, cst=(1 << 23, 0))
+    add_test("add_bcast", 4, 33, astr=0)
+    add_test("add_gather", 9, 7, gather=5)
+    add_test("add_t1_w1", 1, 1)
+    add_test("add_fwd", 37, 128, cst=3, fwd_n=16)
+    add_test("add_small", 19, 64, small=True)
+if which in ("all", "ew"):
+    # every pair of operand values
+    a_all = np.repeat(INT8, 256).reshape(128, 512)
+    b_all = np.tile(INT8, 256).reshape(128, 512)
+    add_test("add_all_pairs", 128, 128, cst=int(rng.integers(len(REAL_LN))), A=a_all, B=b_all)
+    add_test("add_all_pairs_raw", 128, 128, cst="raw", A=a_all, B=b_all)
+if which in ("all", "row", "netlist"):
+    ln_test("ln", 6, ostr_extra=32)
+    ln_test("addln", 5, fuse=True)
+    ln_test("addln_bcast", 4, ostr_extra=64, fuse=True, astr=0, cst=2)
+    ln_test("addln_gather", 7, fuse=True, gather=11, cst=5)
+if which in ("all", "row", "netlist", "fwd"):
+    ln_test("ln_fwd", 5, fwd_n=16, cst=3)
+    ln_test("addln_fwd", 37, fuse=True, fwd_n=40, cst=4)
+if which in ("all", "row", "lncache", "netlist"):
+    ln_test("ln_cache", len(CACHE_REPS), reps=CACHE_REPS, cst="raw", sharp=False)
+    ln_test("addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24, cst=8, sharp=False)
+
 if which == "lnf_tiny":
-    ln_test("f_tiny", 3, fuse=True, fast=0, W=4)
+    ln_test("f_tiny", 3, fuse=True, cst=0, W=4)
 
 if which in ("all", "row", "lnf", "lnf_net"):
-    ln_test("f_before", 4, fuse=True)                     # plain passes, then fast jobs
-    ln_test("f_ln", 8, ostr_extra=32, fast=0)
-    ln_test("f_addln", 9, fuse=True, fast=1)
-    ln_test("f_bcast", 4, ostr_extra=64, fuse=True, astr=0, fast=7)
-    ln_test("f_gather", 7, fuse=True, gather=11, fast=10)
-    ln_test("f_t1", 1, fuse=True, fast=12, sharp=False)
-    ln_test("f_t2", 2, fuse=True, fast=16, fwd_n=16)
-    ln_test("f_rand", 6, fast="rand")
-    ln_test("f_rand_addln", 6, fuse=True, fast="rand")
-    for w in (1, 2, 3, 5, 16, 127):                       # odd and one word: the full-length SQD pass
-        ln_test(f"f_w{w}", 6, fuse=w & 1 == 0, fast=(0, 1, 7, 10, 12, 16)[w % 6], W=w)
-    ln_test("f_w2_cache", len(CACHE_REPS), fast="rand", W=2, reps=CACHE_REPS)
-    ln_test("f_sat", 6, fast=0, sat=True)
-    ln_test("f_sat_rand", 6, fast="rand", sat=True)
-    ln_test("f_sat_addln", 6, fuse=True, fast=12, sat=True)
-    ew_row_test("f_ewrow", 3, 20, 80, 96, 84, mode=2, skew=4)
+    ln_test("f_before", 4, fuse=True, cst="raw")          # other constants, then the model's
+    ln_test("f_ln", 8, ostr_extra=32, cst=0)
+    ln_test("f_addln", 9, fuse=True, cst=1)
+    ln_test("f_bcast", 4, ostr_extra=64, fuse=True, astr=0, cst=7)
+    ln_test("f_gather", 7, fuse=True, gather=11, cst=10)
+    ln_test("f_t1", 1, fuse=True, cst=12)
+    ln_test("f_t2", 2, fuse=True, cst=16, fwd_n=16)
+    ln_test("f_rand", 6)
+    ln_test("f_rand_addln", 6, fuse=True, twice=True)     # the second job queued behind the first
+    for w in (1, 2, 3, 5, 16, 127):                       # odd and one word: Q's second word idle
+        ln_test(f"f_w{w}", 6, fuse=w & 1 == 0, cst=(0, 1, 7, 10, 12, 16)[w % 6], W=w)
+    ln_test("f_w2_cache", len(CACHE_REPS), W=2, reps=CACHE_REPS, sharp=False)
+    ln_test("f_sat", 6, cst=0, sat=True)
+    ln_test("f_sat_rand", 6, sat=True)
+    ln_test("f_sat_addln", 6, fuse=True, cst=12, sat=True)
+    add_test("f_add", 3, 20, 96, 80, 84, skew=4)
     smx_test("f_smx", 4, 37, 40, 44, iskew=2)
-    ln_test("f_after", 5, fuse=True)                      # plain passes after fast jobs
-    ln_test("f_after_ln", 4)
+    ln_test("f_after", 5, fuse=True, cst=9)               # after an ADD job and a softmax
+    ln_test("f_raw", 12, cst="raw", twice=True)
+    ln_test("f_raw_sat", 6, fuse=True, cst="raw", sat=True)
+    ln_test("f_raw_w1", 7, fuse=True, cst="raw", W=1)
+    ln_test("f_raw_w127", 5, cst="raw", W=127)
 
 if which in ("all", "row", "lnf", "lnfc"):
-    ln_test("f_ln_cache", len(CACHE_REPS), reps=CACHE_REPS, fast=1)
-    ln_test("f_addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24, fast=16, sharp=False)
-    ln_test("f_rand_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fast="rand", sharp=False)
-    ln_test("f_t125", 125, fuse=True, fast=10, fwd_n=24, sharp=False)
+    ln_test("f_ln_cache", len(CACHE_REPS), reps=CACHE_REPS, cst=1)
+    ln_test("f_addln_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, fwd_n=24, cst=16, sharp=False)
+    ln_test("f_rand_cache", len(CACHE_REPS), fuse=True, astr=0, reps=CACHE_REPS, sharp=False)
+    ln_test("f_raw_cache", len(CACHE_REPS), reps=CACHE_REPS, cst="raw")
+    ln_test("f_t125", 125, fuse=True, cst=10, fwd_n=24, sharp=False)
 
 if which in ("lnf", "lnfx"):
-    ln_test("f_small", 37, fuse=True, fast=7, small=True, sharp=False)
-    ln_test("f_small_ln", 19, fast=12, small=True)
-    ln_test("f_after_small", 3, fuse=True, fast=0, fwd_n=16)
+    ln_test("f_small", 37, fuse=True, cst=7, small=True, sharp=False)
+    ln_test("f_small_ln", 19, cst=12, small=True)
+    ln_test("f_after_small", 3, fuse=True, cst=0, fwd_n=16)
+    for k in range(len(REAL_LN)):                         # every LayerNorm of the model
+        ln_test(f"f_model{k}", 3, fuse=True, cst=k)
+    # every case of Q's table: several means per job (the low bits of |d|)
+    for n in range(3):
+        ln_test(f"f_qtab{n}", 16, cst="raw", W=(128, 37, 2)[n])
+    assert (q_cases > 0).all(), f"Q cases not covered: {q_cases}"
 
 if which == "lnf_perf":
     # one 125-row ADD+LN job with the row mix of the model: 28% of the rows
     # compute a gain, 53% compute an offset. LNF_PERF_FAST=0 runs the plain passes.
     nb, rows = 512, 125
     P = [dict(zip(SLOT_KEYS, v)) for v in REAL_LN[1]]
-    for i, p in enumerate(P): set_slot(i, p)
-    identity = dict(oa=0, ob=0, l1=20, m1=1 << 30, r1=0, m2=1 << 30, r2=0, lo=0, mo=1 << 30, ro=18, zo=0,
-                    mn=-128, mx=127, mode=1)
-    set_slot(6, identity)
+    k_ = real_cst(1)
     # Rows of one width class differ in k elements raised by one: a different
     # sum (so a different mean), nearly the same sum2 (so the same variance).
     widths = [8, 14, 20, 28, 40, 56]
@@ -1188,7 +1321,7 @@ if which == "lnf_perf":
         x[rng.choice(nb, size=k, replace=False)] += 1
         X.append(x)
     X = np.array(X, dtype=np.int64)
-    mid = [sum(ew_ref(P[0], int(v), meanf(int(p.sum()))) for v in p) for p in patterns]
+    mid = [int(k_.sqd(p, meanf(int(p.sum()))).sum()) for p in patterns]
     assert mid == sorted(mid)
     edges = [(a + b) // 2 for a, b in zip(mid, mid[1:])]
     varf = lambda sm: sum(sm >= e for e in edges)
@@ -1202,23 +1335,18 @@ if which == "lnf_perf":
     for i in range(128):
         table_wr(4, i, int(np.array(gamma[4*i:4*i+4]).astype(np.int8).view(np.uint32)[0]))
         table_wr(5, i, int(np.array(beta[4*i:4*i+4]).astype(np.int8).view(np.uint32)[0]))
-    if int(os.environ.get("LNF_PERF_FAST", "1")):
-        fast_tables(P)
-    else:
-        table_wr(10, 15, 0)
+    cst_tables(k_)
+    res_tables(1 << 23, 0)                     # a + b: with A = 0 the rows are B
     A = np.zeros((1, nb), dtype=np.int64)
     aa = put(A); ba = put(X)
     oa = alloc(rows * nb)
     exp = np.zeros((rows, nb), dtype=np.int64)
     for r in range(rows):
-        x = [int(v) for v in X[r]]
-        mean = meanf(sum(x))
-        iv = inv[varf(sum(ew_ref(P[0], xi, mean) for xi in x)) + 128]
-        for i in range(nb):
-            g = ew_ref(P[1], iv, int(gamma[i]))
-            off = ew_ref(P[3], int(beta[i]), ew_ref(P[2], mean, g))
-            exp[r, i] = ew_ref(P[5], ew_ref(P[4], x[i], g), off)
-    row_cfg(oa, 0, nb, nb, rows, 128, 6)
+        mean = meanf(int(X[r].sum()))
+        iv = inv[varf(int(k_.sqd(X[r], mean).sum())) + 128]
+        g = k_.gain(iv, gamma)
+        exp[r] = k_.out(X[r], g, k_.offset(beta, mean, g))
+    row_cfg(oa, 0, nb, nb, rows, 128)
     cmd(0x1B, BASE + aa, BASE + ba)
     cmd(0x40, 0, 0)
     checks.append((oa, exp, nb, "lnf_perf"))
@@ -1238,10 +1366,9 @@ if which in ("ffn_base", "ffn_old", "ffn_new"):
     Y = np.where(alive[None, :], X1[:, src], zp)
     W2 = rng.integers(-128, 128, size=(N1, N2))
     B2 = rng.integers(-20000, 20000, size=N2)
-    for f, v in enumerate([0, 0, 0, 0, 0, 0, 0, 1, 1 << 30, 0, 0, -128, 127, 0]):
-        cmd(0x60, v, f)
+    res_tables(1 << 23, 0)                     # a + b
     aa = put(X1)
-    one = put(np.ones((T, K1), dtype=np.int64))
+    zero = put(np.zeros((T, K1), dtype=np.int64))
     la = alloc(T * K1)
     w1 = put(W1)
     wb = put(blocked(W2), align=16)
@@ -1249,8 +1376,8 @@ if which in ("ffn_base", "ffn_old", "ffn_new"):
     ya = alloc(T * N1, align=32)
     oa = alloc(T * N2 + 8)
     mult, shift = quantize_multiplier(0.004 / math.sqrt(max(1, alive.sum())))
-    row_cfg(la, K1, K1, K1, T, K1 // 4, 0, fwd=True, small=which == "ffn_new")
-    cmd(0x18, BASE + aa, BASE + one)
+    row_cfg(la, K1, K1, K1, T, K1 // 4, fwd=True, small=which == "ffn_new")
+    cmd(0x18, BASE + aa, BASE + zero)
     cmd(0x40, 0, 0)
     checks.append((la, X1, K1, "ffn_ln1"))
     if which != "ffn_base":
@@ -1261,27 +1388,151 @@ if which in ("ffn_base", "ffn_old", "ffn_new"):
         Z = requant((Y - zp) @ (W2 - 3) + B2, mult, shift, -5)
         if new:
             cmd(0x00, 0x2C | (N1 << 16), 15)
-            gemm(T, N1, N2, 0, N1, wb, 16, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, xload=False, blk=N1 * 16)
+            gemm(T, N1, N2, 0, N1, wb, COLS, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, xload=False, blk=N1 * COLS)
         else:
             cmd(0x00, 0, 15)
             cmd(0x40, 0, 0)
-            cmd(0x58, 0, 0)
+            kmask_count(kp)
             cmd(0x00, 0xC | (N1 << 16), 15)
-            gemm(T, kp, N2, ya, N1, wb, 16, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, blk=N1 * 16)
+            gemm(T, kp, N2, ya, N1, wb, COLS, True, b2, oa, N2, 128, -3, mult, shift, -5, -128, 127, blk=N1 * COLS)
             checks.append((ya, Y, N1, "ffn1"))
         cmd(0x00, 0, 15)
         cmd(0x40, 0, 0)
         checks.append((oa, Z, N2, f"ffn2(kept={kp})"))
 
-if which in ("all", "ew"):
-    ew_test(2000)
-if which == "netlist":
-    ew_test(200)
-np.save("ew_expected.npy", np.array(ew_expected, dtype=np.uint64))
+# ---- column blocks: partial last blocks, page crossings, gather ----
+def plain_gemm(name, T, K, N, km=False, blkw=False, oblk=False, wskew=None, oskew=None, sparse_out=0):
+    # wskew / oskew: place W (block j at wa + j * blk) / the output at that byte
+    # offset from a 4 KB boundary (negative: just below the next one)
+    X = rng.integers(-128, 128, size=(T, K), dtype=np.int64)
+    Wn = rng.integers(-128, 128, size=(N, K), dtype=np.int64)
+    Wp = np.zeros((padded(N), K), dtype=np.int64); Wp[:N] = Wn
+    Wm = blocked(Wn.T) if blkw else Wp.T if km else Wp
+    xa = put(X, skew=1)
+    if wskew is None:
+        wa = put(Wm)
+    else:
+        wa = put(Wm, align=4096, skew=wskew % 4096)
+    B = rng.integers(-20000, 20000, size=padded(N))
+    mult, shift = quantize_multiplier(0.01 / math.sqrt(K) / 10)
+    Z = requant((X + 7) @ (Wn - 4).T + B[:N], mult, shift, 2)
+    ws = COLS if blkw else padded(N) if km else K
+    stride = COLS if oblk else N
+    size = padded(N) // COLS * T * COLS if oblk else T * N
+    oa = alloc(size + 8) if oskew is None else alloc(size + 8, align=4096, skew=oskew % 4096)
+    gemm(T, K, N, xa, K, wa, ws, km or blkw, put32(B), oa, stride, 7, -4, mult, shift, 2, -128, 127,
+         blk=K * COLS if blkw else 0, oblk=T * COLS if oblk else 0)
+    if oblk:
+        for j in range(padded(N) // COLS):
+            checks.append((oa + j * T * COLS, Z[:, COLS * j:COLS * j + COLS], COLS, f"{name}.{j}"))
+    else:
+        checks.append((oa, Z, N, name))
+
+def part_tests():
+    # N that is no multiple of COLS, every kind of W layout
+    for i, N in enumerate((1, 3, COLS - 1, COLS + 1, 2 * COLS + 7, 3 * COLS - 3)):
+        plain_gemm(f"part_n{N}", 19, 12, N, oskew=None if i % 2 else 4096 - 30)
+    plain_gemm("part_km", 21, 10, 2 * COLS + 5, km=True)
+    plain_gemm("part_blk", 21, 33, 2 * COLS + 5, blkw=True, oblk=True)
+
+def page_tests():
+    # blocked W: a run whose page boundary lies at each word offset of a row
+    for o in range(COLS // 4):
+        plain_gemm(f"page_w{4 * o}", 17, 60, COLS + 5, blkw=True, wskew=-(7 * COLS + 4 * o))
+    # longer than one burst, and boundaries at many offsets
+    plain_gemm("page_w_long", 9, 700, COLS, blkw=True, wskew=-(50 * COLS + 8))
+    # blocked output: the boundary at each byte offset of a row
+    for o in range(COLS):
+        plain_gemm(f"page_o{o}", 5, 6, COLS + 3, oblk=True, oskew=-(2 * COLS + o))
+    # unaligned full-width rows across a page
+    for o in range(1, COLS):
+        plain_gemm(f"page_u{o}", 3, 5, COLS, oskew=-(COLS + 3 + o))
+
+def gather_page_test(name, frac, o, T=19, N1=400):
+    # GEMM A records which columns of Y are live (Y = X1[:, src], else -128);
+    # GEMM B gathers W2 from blocks of N1 rows of COLS bytes. A page boundary of
+    # block 0 lies o bytes into row kb; the rows around it are kept.
+    K1, N2 = 8, COLS + 2
+    kb = 60
+    keep = rng.random(N1) < frac
+    keep[kb - 2:kb + 3] = True
+    if frac < 1:
+        keep[[kb - 4, kb + 5]] = False
+    X1 = rng.integers(-127, 128, size=(T, K1), dtype=np.int64)
+    src = rng.integers(0, K1, size=N1)
+    W1 = np.zeros((N1, K1), dtype=np.int64)
+    W1[np.arange(N1), src] = keep
+    Y = np.where(keep[None, :], X1[:, src], -128)
+    ya = alloc(T * N1, align=32)
+    cmd(0x00, 0x3, 15)
+    gemm(T, K1, N1, put(X1), K1, put(W1), K1, False, None, ya, N1, 128, 0, 1 << 30, 1, -128, -128, 127)
+    checks.append((ya, Y, N1, name + "_a"))
+    kp = int(keep.sum())
+    kmask_count(kp)
+    W2 = rng.integers(-128, 128, size=(N1, N2), dtype=np.int64)
+    wb = put(blocked(W2), align=4096, skew=4096 - (kb * COLS + o))
+    B2 = rng.integers(-20000, 20000, size=padded(N2))
+    m2, s2 = quantize_multiplier(0.03 / math.sqrt(kp) / 10)
+    oa = alloc(T * N2 + 8)
+    cmd(0x00, 0x4 | (N1 << 16), 15)
+    gemm(T, kp, N2, ya, N1, wb, COLS, True, put32(B2), oa, N2, 128, -3, m2, s2, -5, -128, 127, blk=N1 * COLS)
+    cmd(0x00, 0, 15)
+    checks.append((oa, requant((Y + 128) @ (W2 - 3) + B2[:N2], m2, s2, -5), N2, name + f"_b(k'={kp}/{N1})"))
+
+def ffx_vcols_test():
+    # ffx RUNs with every possible number of valid columns in the last one. The
+    # first pair (N = 2048) leaves zp in all columns at or above 2 COLS; the later
+    # ones record N < 2048 columns, so FFN2 sees zp there only if the last RUN
+    # wrote none of the columns past N: not in the X buffer, not in the bitmap,
+    # not in the k-mask.
+    T, K1, N2, zp = 37, 16, COLS + 4, -128
+    for v, N in enumerate([2048] + [2 * COLS + i for i in range(1, COLS + 1)]):
+        if v and v % 2 == 0 and v not in (COLS, COLS - 1):
+            continue
+        X1 = rng.integers(-127, 128, size=(T, K1), dtype=np.int64)
+        src = rng.integers(0, K1, size=2048 + COLS)     # rows past N hold weights too
+        W1 = np.zeros((2048 + COLS, K1), dtype=np.int64)
+        W1[np.arange(2048 + COLS), src] = 1
+        alive = rng.random(2048) < 0.5
+        alive[:4] = True
+        if v == 0:
+            alive[2 * COLS:] = False
+            W1[np.flatnonzero(~alive)] = 0
+        else:
+            alive[N - 3:N] = True
+            alive[N:] = False
+            W1[np.flatnonzero(~alive[:N])] = 0
+        Y = np.where(alive[None, :], X1[:, src[:2048]], zp)
+        res_tables(1 << 23, 0)                     # X1 + zeros
+        zero = put(np.zeros((T, K1), dtype=np.int64))
+        la = alloc(T * K1)
+        row_cfg(la, K1, K1, K1, T, K1 // 4, fwd=True, small=True)
+        cmd(0x18, BASE + put(X1), BASE + zero)
+        checks.append((la, X1, K1, f"ffx_vcols_ln1_{v}"))
+        cmd(0x00, 0x13, 15)
+        gemm(T, K1, N, 0, K1, put(W1), K1, False, None, ffn1_at, N, 128, 0, 1 << 30, 1, zp, -128, 127, xload=False, wait=False)
+        kmask_count(int(alive.sum()))
+        W2 = rng.integers(-128, 128, size=(2048, N2))
+        m2, s2 = quantize_multiplier(0.004 / math.sqrt(max(1, alive.sum())))
+        ffx_ffn2(f"ffx_vcols_n{N}", Y, zp, W2, rng.integers(-20000, 20000, size=N2), -3, m2, s2, -5)
+
+if which in ("all", "part"):
+    part_tests()
+if which in ("gs", "page"):
+    page_tests()
+    for i, frac in enumerate((0.03, 0.3, 0.7, 1.0)):
+        # the boundary between two rows, and inside one
+        gather_page_test(f"gpage_{int(100 * frac)}a", frac, 0)
+        gather_page_test(f"gpage_{int(100 * frac)}b", frac, 4 * (1 + i % (COLS // 4 - 1)))
+
+if which in ("ffx", "ffxv"):
+    ffx_vcols_test()
+
+np.save("status_expected.npy", np.array(status_expected, dtype=np.uint64))
 
 with open("mem.hex", "w") as f:
     words = mem.view(np.uint32)
-    f.write("\n".join(f"{w:08x}" for w in words))
+    f.write("\n".join(f"{w:08x}" for w in words) + "\n")
 with open("cmds.hex", "w") as f:
     for c in cmds:
         f.write(f"{c[0]:08x}\n{c[1]:08x}\n{c[2]:08x}\n")

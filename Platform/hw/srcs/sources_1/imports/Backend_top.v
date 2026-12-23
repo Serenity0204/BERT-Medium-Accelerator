@@ -709,6 +709,7 @@ wire        mem_hit;
 wire [31:0] mem_dcache_daddr, mem_dcache_data;
 wire [ 8:0] mem_dcache_idx_fast, mem_dcache_idx_slow;
 wire        mem_dcache_idx_sel;
+wire [ 2:0] mem_dcache_ofs_fast;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
@@ -726,7 +727,7 @@ wire        mem_busy;
 // hit -- lets PipelineCtrl.v admit a second mem op back-to-back instead of
 // fully serializing (see MEM.v's mem_confirmed_hit_o header comment).
 wire        mem_confirmed_hit;
-wire [31:0] dcache_in_value_i, dcache_in_value0, dcache_in_value1;
+wire [31:0] dcache_in_value0, dcache_in_value1;
 wire        dcache_in_sel;
 wire [31:0] dcache_in_raw0, dcache_in_raw1, dcache_in_byp_data;
 wire [ 3:0] dcache_in_byp0, dcache_in_byp1;
@@ -756,11 +757,11 @@ MEM m_MEM (
 
     .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
     .dcache_idx_fast_o   (mem_dcache_idx_fast), .dcache_idx_slow_o (mem_dcache_idx_slow), .dcache_idx_sel_o (mem_dcache_idx_sel),
+    .dcache_ofs_fast_o   (mem_dcache_ofs_fast),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
-    .dcache_resp_data_i  (dcache_in_value_i),
     .dcache_resp_data0_i (dcache_in_value0), .dcache_resp_data1_i (dcache_in_value1), .dcache_resp_sel_i (dcache_in_sel),
     .dcache_raw0_i (dcache_in_raw0), .dcache_raw1_i (dcache_in_raw1), .dcache_byp0_i (dcache_in_byp0),
     .dcache_byp1_i (dcache_in_byp1), .dcache_byp_data_i (dcache_in_byp_data), .dcache_resp_valid_i (dcache_in_valid_i),
@@ -817,8 +818,9 @@ assign wb_wr_next_fwd     = wb_reg_wr_en & wb_pc_valid & wb_is_impl;
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_idx_fast_i    (mem_dcache_idx_fast), .cpu_idx_slow_i (mem_dcache_idx_slow), .cpu_idx_sel_i (mem_dcache_idx_sel),
+    .cpu_ofs_fast_i    (mem_dcache_ofs_fast),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
-    .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i),
+    .cpu_req_rd        (mem_dcache_req_rd),
     .cpu_data0_o (dcache_in_value0), .cpu_data1_o (dcache_in_value1), .cpu_data_sel_o (dcache_in_sel), .dcache_rdy_o      (),
     .cpu_raw0_o (dcache_in_raw0), .cpu_raw1_o (dcache_in_raw1), .cpu_byp0_o (dcache_in_byp0),
     .cpu_byp1_o (dcache_in_byp1), .cpu_byp_data_o (dcache_in_byp_data),

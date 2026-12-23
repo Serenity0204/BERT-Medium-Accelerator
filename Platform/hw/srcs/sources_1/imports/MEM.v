@@ -87,6 +87,7 @@ module MEM
     ,output  [ 8:0]  dcache_idx_fast_o   // dcache_daddr_o = slow_sel ? slow : fast
     ,output  [ 8:0]  dcache_idx_slow_o
     ,output          dcache_idx_sel_o
+    ,output  [ 2:0]  dcache_ofs_fast_o   // word offset for dcache_raw*/byp* below
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -96,11 +97,10 @@ module MEM
     ,output          dcache_writeback_o
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
     ,input           dcache_clean_done_i
-    ,input   [31:0]  dcache_resp_data_i
-    ,input   [31:0]  dcache_resp_data0_i   // the two ways' words; dcache_resp_data_i is
+    ,input   [31:0]  dcache_resp_data0_i   // the two ways' words; the read word is
     ,input   [31:0]  dcache_resp_data1_i   // dcache_resp_sel_i ? data1 : data0
     ,input           dcache_resp_sel_i
-    // the parts of data0/data1, see dcache_pro.v
+    // the parts of data0/data1 at dcache_ofs_fast_o, see dcache_pro.v
     ,input   [31:0]  dcache_raw0_i
     ,input   [31:0]  dcache_raw1_i
     ,input   [ 3:0]  dcache_byp0_i
@@ -226,7 +226,8 @@ mmu u_mmu (
     .lsu_in_invalidate_i (lsu_mmu_dinvalidate), .lsu_in_writeback_i  (lsu_mmu_dwriteback),
     .lsu_in_zero_i       (lsu_mmu_dzero), .lsu_in_i_invalidate_i(lsu_mmu_iinvalidate),
     .lsu_out_value_o     (mmu_lsu_data), .lsu_out_valid_o     (mmu_lsu_valid),
-    .dcache_in_value_i   (dcache_resp_data_i), .dcache_in_valid_i   (dcache_resp_valid_i),
+    .dcache_in_value0_i  (dcache_resp_data0_i), .dcache_in_value1_i  (dcache_resp_data1_i),
+    .dcache_in_sel_i     (dcache_resp_sel_i), .dcache_in_valid_i   (dcache_resp_valid_i),
     .dcache_addr_o       (mmu_dcache_addr), .dcache_value_o      (mmu_dcache_data),
     .dcache_rd_o         (mmu_dcache_rd), .dcache_wr_o         (mmu_dcache_wr),
     .dcache_mask_o       (mmu_dcache_mask), .dcache_flush_o      (dcache_flush_o),
@@ -275,7 +276,7 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's
-// cs never leaves IDLE on a hit, so its word-select mux re-reads cpu_daddr_i
+// cs never leaves IDLE on a hit, so its way select compares cpu_daddr_i's tag
 // live on the very cycle the read data appears) -- otherwise mmu.v's existing
 // request passes through unchanged. reg_mem_addr_i/reg_mem_data_wr_i/
 // reg_mem_mask_i/reg_mem_rd_i/reg_mem_wr_i are already held steady by
@@ -306,6 +307,10 @@ assign dcache_daddr_o  = slow_sel ? mmu_dcache_addr : reg_mem_addr_i;
 assign dcache_idx_fast_o = reg_mem_addr_i[13:5];
 assign dcache_idx_slow_o = mmu_dcache_addr[13:5];
 assign dcache_idx_sel_o  = slow_sel;
+// The fast extraction's word offset comes from the held address alone: in the
+// cycles its result is used (take) slow_sel is 0, and the select through
+// dcache_daddr_o would put the MMU's address on the path to WB's result.
+assign dcache_ofs_fast_o = reg_mem_addr_i[4:2];
 assign dcache_data_o   = slow_sel ? mmu_dcache_data : reg_mem_data_wr_i;
 assign dcache_mask_o   = slow_sel ? mmu_dcache_mask : reg_mem_mask_i;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
@@ -413,6 +418,16 @@ always @(posedge clk_i) if (rst_i && take &&
         (y[0] !== fast_extract(dcache_resp_data0_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh) ||
          y[1] !== fast_extract(dcache_resp_data1_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh)))
     $display("EXTRACT_MISMATCH t=%0t mask=%b", $time, reg_mem_mask_i);
+
+// The words at the fast offset against the ones selected by dcache_daddr_o.
+function [31:0] merge(input [31:0] raw, input [3:0] byp, input [31:0] d);
+    integer b;
+    for (b = 0; b < 4; b = b + 1) merge[8*b +: 8] = byp[b] ? d[8*b +: 8] : raw[8*b +: 8];
+endfunction
+always @(posedge clk_i) if (rst_i && take &&
+        (merge(dcache_raw0_i, dcache_byp0_i, dcache_byp_data_i) !== dcache_resp_data0_i ||
+         merge(dcache_raw1_i, dcache_byp1_i, dcache_byp_data_i) !== dcache_resp_data1_i))
+    $display("DCACHE_OFS_MISMATCH t=%0t addr=%h", $time, reg_mem_addr_i);
 `endif
 
 endmodule

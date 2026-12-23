@@ -54,7 +54,7 @@ RC      := $(BUILD)/random_check
 RC_OBJS := $(filter-out $(BUILD)/app/host/main_host.o $(BUILD)/model_blob.o,$(OBJS)) $(BUILD)/app/host/random_check.o
 # No NPU_EMU_NO_COPY: the patched TRANSPOSE kernel has no fallback when the copy
 # is refused. Its copies stay on the emulator's identity GEMM.
-REF_ENV := NPU_EMU_NO_GEMM=1 NPU_EMU_NO_EWU=1
+REF_ENV := NPU_EMU_NO_GEMM=1
 
 $(RC)/blob_npu.o: BLOB := models/bert_npu.tflite
 $(RC)/blob_ref.o: BLOB := models/bert_medium_int8.tflite

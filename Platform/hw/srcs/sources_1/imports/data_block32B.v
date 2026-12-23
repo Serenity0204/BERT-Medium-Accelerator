@@ -42,8 +42,11 @@ module data_block32B(
     input mem_wr,
     input [8:0]index,
     input [2:0]word_offset, 
+    input [2:0]word_offset_f, // for raw_f_o / byp_f_o only (MEM.v's fast load)
     output [31:0]raw_o,      // the RAM word at word_offset, without the bypass
     output [3:0]byp_o,       // its bytes that must come from the bypass
+    output [31:0]raw_f_o,    // raw_o and byp_o at word_offset_f
+    output [3:0]byp_f_o,
     output [255:0]byp_din_o, // the bypass words (the same for both ways)
     output [255:0]mem_data_o
     );
@@ -92,6 +95,9 @@ module data_block32B(
     (* keep = "true" *) wire [31:0] raw_word = raw_w[word_offset];
     assign raw_o = raw_word;
     assign byp_o = byp_w[word_offset];
+    (* keep = "true" *) wire [31:0] raw_word_f = raw_w[word_offset_f];
+    assign raw_f_o = raw_word_f;
+    assign byp_f_o = byp_w[word_offset_f];
     assign mem_data_o = {word_o[7],word_o[6],word_o[5],word_o[4],word_o[3],word_o[2],word_o[1],word_o[0]};
     
     

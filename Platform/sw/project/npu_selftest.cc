@@ -1,4 +1,4 @@
-// On-board NPU self-test: GEMM and EW results against a C reference.
+// On-board NPU self-test: GEMM and row-unit results against a C reference.
 #include "npu_selftest.h"
 
 #include <stdint.h>
@@ -41,12 +41,14 @@ namespace
     alignas(32) int8_t O[64 * 56];
     alignas(32) int8_t R[64 * 56];
 
-    int gemm_case(const char* name, int T, int K, int N, bool kmajor, bool bias)
+    // blocked: W and the output per block of kNpuCols columns (w_block, out_block)
+    int gemm_case(const char* name, int T, int K, int N, bool kmajor, bool bias, bool blocked = false)
     {
-        const int xs = K + 3, os = N + 5;
-        const int ws = kmajor ? ((N + 3) & ~3) : K + 1;
+        const int blocks = (N + kNpuCols - 1) / kNpuCols;
+        const int xs = K + 3, os = blocked ? kNpuCols : N + 5;
+        const int ws = blocked ? kNpuCols : kmajor ? ((N + 3) & ~3) : K + 1;
         for (int i = 0; i < T * xs; ++i) X[i] = rnd8();
-        for (int i = 0; i < (kmajor ? K : N) * ws; ++i) W[i] = rnd8();
+        for (int i = 0; i < (blocked ? blocks * K : kmajor ? K : N) * ws; ++i) W[i] = rnd8();
         for (int i = 0; i < N; ++i) B[i] = rnd(-20000, 20000);
         memset(O, 0x5A, sizeof(O));
         NpuGemm g{};
@@ -56,17 +58,20 @@ namespace
         g.x_offset = 7; g.w_offset = 0;
         g.multiplier = 1518500250; g.shift = -9;
         g.out_offset = -3; g.act_min = -128; g.act_max = 127;
+        if (blocked) { g.w_block = K * kNpuCols; g.out_block = T * kNpuCols; }
         const bool ok = npu_gemm(g);
         int bad = 0, stray = 0;
+        const int cols = blocked ? blocks * kNpuCols : os;   // bytes of a row to check
         for (int t = 0; t < T; ++t)
-            for (int n = 0; n < os; ++n)
+            for (int n = 0; n < cols; ++n)
             {
-                const int8_t got = O[t * os + n];
+                const int j = n / kNpuCols, c = n % kNpuCols;
+                const int8_t got = blocked ? O[(j * T + t) * kNpuCols + c] : O[t * os + n];
                 if (n >= N) { stray += got != 0x5A; continue; }
                 int32_t acc = bias ? B[n] : 0;
                 for (int k = 0; k < K; ++k)
                 {
-                    const int32_t w = kmajor ? W[k * ws + n] : W[n * ws + k];
+                    const int32_t w = blocked ? W[(j * K + k) * kNpuCols + c] : kmajor ? W[k * ws + n] : W[n * ws + k];
                     acc += (X[t * xs + k] + g.x_offset) * (w + g.w_offset);
                 }
                 int32_t v = mbqm(acc, g.multiplier, g.shift) + g.out_offset;
@@ -82,35 +87,129 @@ namespace
         return bad + stray + !ok;
     }
 
-    int ew_case()
+    // Constants of unit L (npu_ew.v): the residual ADD
+    // sat8((a * 2^23 + b * mb + C) >>> 23).
+    void add_constants(int32_t mb, int64_t c)
     {
-        EwParams p{};
-        p.mode = EwMode::Add;
-        p.a_offset = 5; p.b_offset = -9; p.left_shift = 20;
-        p.a_multiplier = 1073741824; p.a_shift = 0;
-        p.b_multiplier = 1288490189; p.b_shift = -1;
-        p.out_multiplier = 1717986918; p.out_shift = -19;
-        p.out_offset = 2; p.act_min = -128; p.act_max = 127;
-        ew_config(0, p);
-        const int n = 256;
-        for (int i = 0; i < 2 * n; ++i) X[i] = rnd8();
-        ew_run<0>(X, X + n, O, n);
+        npu_row_table(kRowLnConst, 24, static_cast<uint32_t>(mb) & 0x1FFFFFF);
+        npu_row_table(kRowLnConst, 25, static_cast<uint32_t>(c));
+        npu_row_table(kRowLnConst, 26, static_cast<uint32_t>(c >> 32) & 0xFF);
+    }
+
+    // ADD jobs, rows of odd and even word counts.
+    int add_case()
+    {
+        const int32_t mb = -5033165;                        // about -0.6
+        const int64_t c = (int64_t{37} << 23) + 4194304;    // about 37.5
+        add_constants(mb, c);
         int bad = 0;
-        for (int i = 0; i < n; ++i)
+        bool ok = true;
+        for (int words = 15; words <= 16; ++words)
         {
-            const int32_t a = (X[i] + p.a_offset) * (1 << p.left_shift);
-            const int32_t b = (X[n + i] + p.b_offset) * (1 << p.left_shift);
-            const int32_t s = mbqm(a, p.a_multiplier, p.a_shift) + mbqm(b, p.b_multiplier, p.b_shift);
-            int32_t v = mbqm(s, p.out_multiplier, p.out_shift) + p.out_offset;
-            v = v < -128 ? -128 : v > 127 ? 127 : v;
-            if (O[i] != v)
+            const int rows = 9, n = 4 * words;
+            for (int i = 0; i < 2 * rows * n; ++i) X[i] = rnd8();
+            memset(O, 0x5A, sizeof(O));
+            npu_cache_clean();
+            ok = npu_row_add_issue(X, n, X + rows * n, n, O, n, rows, words) && npu_wait() && ok;
+            npu_cache_invalidate(O, sizeof(O));
+            for (int i = 0; i < rows * n; ++i)
             {
-                if (bad < 4) printf("  ew i=%d got=%d want=%d\n", i, O[i], (int)v);
-                ++bad;
+                const int64_t z = X[i] * (int64_t{1} << 23) + X[rows * n + i] * static_cast<int64_t>(mb) + c;
+                int64_t v = z >> 23;
+                v = v < -128 ? -128 : v > 127 ? 127 : v;
+                if (O[i] != v)
+                {
+                    if (bad < 4) printf("  add i=%d got=%d want=%d\n", i, O[i], (int)v);
+                    ++bad;
+                }
             }
+            bad += O[rows * n] != 0x5A;
         }
-        printf("[%s] ew add n=%d mismatches=%d\n", bad ? "FAIL" : "PASS", n, bad);
-        return bad;
+        printf("[%s] add rows: ok=%d mismatches=%d\n", bad || !ok ? "FAIL" : "PASS", ok, bad);
+        return bad + !ok;
+    }
+
+    // An ADD+LN job with constants that make the steps simple integer ones, so
+    // that the C reference is short (table formats: npu_ew.v):
+    //   x = sat8(a + b), mean = floor(sum x / n), var = floor(sum q(x) / n),
+    //   q(x) = min(255, 4 |x - mean|) - 128, inv = (var + 128) / 4,
+    //   g = sat8(inv * gamma >> 4),
+    //   out = sat8(sat8(x * g >> 4) + sat8(beta - sat8(mean * g >> 4)))
+    int sat8(int v) { return v < -128 ? -128 : v > 127 ? 127 : v; }
+
+    int addln_case()
+    {
+        add_constants(1 << 23, 0);
+        for (int i = 0; i < 24; ++i)
+        {
+            uint32_t v = 0;                                           // M: C, offsets and shifts 0
+            if (i < 3) v = 1 << 23;                                   // M: m, so M = a * b >> 4
+            if (i == 16 || i == 20 || i == 21) v = 1 << 23;           // A: SUB ma, ADD ma and mb
+            if (i == 17) v = static_cast<uint32_t>(-(1 << 23)) & 0x1FFFFFF;   // A: SUB mb
+            npu_row_table(kRowLnConst, i, v);
+        }
+        for (int i = 0; i < 128; ++i)
+        {
+            const int mean = 2 * i - 128;
+            npu_row_table(kRowLnOffs, i,
+                          (static_cast<uint32_t>(-64 * mean) & 0xFFFF) | (static_cast<uint32_t>(-64 * (mean + 1)) << 16));
+        }
+        alignas(32) static int8_t gamma[64], beta[64];
+        for (int i = 0; i < 64; ++i) gamma[i] = rnd8();
+        for (int i = 0; i < 64; ++i) beta[i] = rnd8();
+        for (int i = 0; i < 16; ++i)
+        {
+            npu_row_table(kRowGamma, i, reinterpret_cast<const uint32_t*>(gamma)[i]);
+            npu_row_table(kRowBeta, i, reinterpret_cast<const uint32_t*>(beta)[i]);
+        }
+        for (int i = 0; i < 512; ++i)
+        {
+            const uint32_t lo = 2 * i < 255 ? 2 * i : 255, hi = 2 * i + 1 < 255 ? 2 * i + 1 : 255;
+            npu_row_table(kRowLnSqd, i, (lo << 4) | (hi << 20));
+        }
+        int bad = 0;
+        bool ok = true;
+        for (int words = 15; words <= 16; ++words)
+        {
+            const int rows = 7, n = 4 * words;
+            for (int i = 0; i < 256; ++i)
+            {
+                // the searches give v from a sum of n * v on
+                npu_row_table(kRowMeanThr, i, static_cast<uint32_t>((i - 128) * n) & 0x3FFFF);
+                npu_row_table(kRowVarThr, i, static_cast<uint32_t>((i - 128) * n) & 0x3FFFF);
+                npu_row_table(kRowInv, i, 0x100 | (i >> 2));
+            }
+            for (int i = 0; i < 2 * rows * n; ++i) X[i] = static_cast<int8_t>(rnd(-90, 90));
+            memset(O, 0x5A, sizeof(O));
+            npu_cache_clean();
+            ok = npu_row_add_ln_issue(X, n, X + rows * n, n, O, n, rows, words) && npu_wait_flags() == 0 && ok;
+            npu_cache_invalidate(O, sizeof(O));
+            for (int r = 0; r < rows; ++r)
+            {
+                int x[64], sum = 0, sq = 0;
+                for (int k = 0; k < n; ++k) sum += x[k] = sat8(X[r * n + k] + X[(rows + r) * n + k]);
+                const int mean = sat8((sum + 128 * n) / n - 128);
+                for (int k = 0; k < n; ++k)
+                {
+                    const int d = 4 * (x[k] > mean ? x[k] - mean : mean - x[k]);
+                    sq += (d < 255 ? d : 255) - 128;
+                }
+                const int inv = (sat8((sq + 128 * n) / n - 128) + 128) >> 2;
+                for (int k = 0; k < n; ++k)
+                {
+                    const int g = sat8((inv * gamma[k]) >> 4);
+                    const int want = sat8(sat8((x[k] * g) >> 4) + sat8(beta[k] - sat8((mean * g) >> 4)));
+                    if (O[r * n + k] != want)
+                    {
+                        if (bad < 4) printf("  addln r=%d k=%d got=%d want=%d\n", r, k, O[r * n + k], want);
+                        ++bad;
+                    }
+                }
+            }
+            bad += O[rows * n] != 0x5A;
+        }
+        printf("[%s] add+ln rows: ok=%d mismatches=%d\n", bad || !ok ? "FAIL" : "PASS", ok, bad);
+        return bad + !ok;
     }
 
     // An FFN pair that stays on chip: a row job forwards X into the small X
@@ -119,7 +218,8 @@ namespace
     int ffx_case()
     {
         constexpr int T = 20, K1 = 32, N1 = 2048, N2 = 16;
-        alignas(32) static int8_t in[T * K1], ones[T * K1], ln[T * K1], w1[N1 * K1], w2[N1 * N2];
+        static_assert(N2 <= kNpuCols, "one column block");
+        alignas(32) static int8_t in[T * K1], zeros[T * K1], ln[T * K1], w1[N1 * K1], w2[N1 * kNpuCols];
         alignas(32) static int8_t mid[T * N1], out[T * N2];
         alignas(32) static int32_t bias[N2];
         for (int t = 0; t < T; ++t)
@@ -127,31 +227,26 @@ namespace
             {
                 // whole columns of a group at the zero point
                 in[t * K1 + k] = (t / 16 + k) % 3 == 0 ? -128 : rnd8();
-                ones[t * K1 + k] = 1;
             }
         // column n of GEMM A's output is column n % K1 of X, or dead
         memset(w1, 0, sizeof(w1));
         for (int n = 0; n < N1; ++n)
             if (n % 5 == 0 || n > 2040) w1[n * K1 + n % K1] = 1;
-        for (int i = 0; i < N1 * N2; ++i) w2[i] = rnd8();
+        for (int i = 0; i < N1 * kNpuCols; ++i) w2[i] = rnd8();
         for (int i = 0; i < N2; ++i) bias[i] = rnd(-20000, 20000);
         if (!npu_ffx_supported()) return 0;
-        EwParams mul{};
-        mul.mode = EwMode::Mul;
-        mul.out_multiplier = 1 << 30; mul.out_shift = 1;
-        mul.act_min = -128; mul.act_max = 127;
-        ew_config(0, mul);
+        add_constants(1 << 23, 0);   // in + zeros
         NpuGemm a{};
         a.x = ln; a.x_stride = K1; a.w = w1; a.w_stride = K1; a.out = mid; a.out_stride = N1;
         a.T = T; a.K = K1; a.N = N1; a.x_offset = 128; a.multiplier = 1 << 30; a.shift = 1;
         a.out_offset = -128; a.act_min = -128; a.act_max = 127;
         NpuGemm b{};
-        b.x = mid; b.x_stride = N1; b.w = w2; b.w_stride = 16; b.w_kmajor = true; b.w_block = N1 * 16;
+        b.x = mid; b.x_stride = N1; b.w = w2; b.w_stride = kNpuCols; b.w_kmajor = true; b.w_block = N1 * kNpuCols;
         b.bias = bias; b.out = out; b.out_stride = N2; b.T = T; b.K = N1; b.N = N2;
         b.x_offset = 128; b.w_offset = -3; b.multiplier = 1518500250; b.shift = -11;
         b.out_offset = 4; b.act_min = -128; b.act_max = 127;
         npu_cache_clean();
-        bool ok = npu_row_ew_issue(in, K1, ones, K1, ln, K1, T, K1 / 4, 0, true, true);
+        bool ok = npu_row_add_issue(in, K1, zeros, K1, ln, K1, T, K1 / 4, true, true);
         npu_ffx_record();
         npu_gemm_issue(a, true);
         npu_ffx_apply(N1);
@@ -168,7 +263,7 @@ namespace
                 for (int k = 0; k < N1; ++k)
                 {
                     const int32_t y = k % 5 == 0 || k > 2040 ? in[t * K1 + k % K1] : -128;
-                    acc += (y + b.x_offset) * (w2[k * N2 + n] + b.w_offset);   // one block: [K][16]
+                    acc += (y + b.x_offset) * (w2[k * kNpuCols + n] + b.w_offset);   // one block: [K][kNpuCols]
                 }
                 int32_t v = mbqm(acc, b.multiplier, b.shift) + b.out_offset;
                 v = v < -128 ? -128 : v > 127 ? 127 : v;
@@ -216,13 +311,10 @@ namespace
     // Cycle costs of the NPU paths that the kernels use per element.
     void bench()
     {
-        alignas(32) static int8_t a[512], b[512], o[512];
+        alignas(32) static int8_t a[512], o[512];
         uint32_t t0 = perf_get_mcycle();
         for (int i = 0; i < 256; ++i) npu_op<0x50>(0, 0);
         const uint32_t status = perf_get_mcycle() - t0;
-        t0 = perf_get_mcycle();
-        for (int i = 0; i < 4; ++i) ew_run<0>(a, b, o, 512);
-        const uint32_t ew = perf_get_mcycle() - t0;
         t0 = perf_get_mcycle();
         for (int i = 0; i < 4; ++i) memcpy(o, a, 512);
         const uint32_t copy = perf_get_mcycle() - t0;
@@ -234,8 +326,8 @@ namespace
         npu_cache_invalidate(big, sizeof(big));
         const uint32_t inval = perf_get_mcycle() - t0;
         printf("bench: invalidate 64KB %u cyc\n", (unsigned)inval);
-        printf("bench: status op %u cyc, ew %u cyc/word (push+pop), memcpy %u cyc/word, fence.i %u cyc\n",
-               (unsigned)(status / 256), (unsigned)(ew / 512), (unsigned)(copy / 512), (unsigned)clean);
+        printf("bench: status op %u cyc, memcpy %u cyc/word, fence.i %u cyc\n",
+               (unsigned)(status / 256), (unsigned)(copy / 512), (unsigned)clean);
     }
 
     int copy_case(int piece)
@@ -276,8 +368,11 @@ void npu_selftest()
     fails += gemm_case("small", 3, 8, 5, false, false);
     fails += gemm_case("rowmajor", 37, 69, 45, false, true);
     fails += gemm_case("kmajor", 29, 70, 44, true, false);
+    fails += gemm_case("blocked45", 29, 70, 45, true, true, true);
+    fails += gemm_case("blocked24", 33, 66, 24, true, true, true);
     fails += gemm_case("tiny", 1, 1, 1, false, true);
-    fails += ew_case();
+    fails += add_case();
+    fails += addln_case();
     fails += ffx_case();
     fails += copy_case(16);
     fails += copy_case(32);

@@ -2,7 +2,7 @@
 // NPU testbench: AXI memory model with random stalls, commands read from a file.
 // cmds.hex holds {funct7, rs1, rs2} triples; funct7 = 0x40 is WAIT.
 module tb_npu;
-    parameter MEMW = 1048576;           // 4 MiB of words
+    parameter MEMW = 2097152;           // 8 MiB of words
     parameter [31:0] BASE = 32'h60000000;
     reg clk = 0, rst_n = 0;
     always #5 clk = ~clk;
@@ -121,7 +121,7 @@ module tb_npu;
 
     // ---------------- command driver ----------------
     reg [31:0] cmds [0:262143];
-    integer pc, cycles, t0, ncmd, ewf, ewf2, di;
+    integer pc, cycles, t0, ncmd, fout, statf, di;
     task issue(input [31:0] f, input [31:0] a, input [31:0] b);
         begin
             @(negedge clk);
@@ -137,7 +137,7 @@ module tb_npu;
         if (!$value$plusargs("latency=%d", latency)) latency = 10;
         $readmemh("mem.hex", mem);
         $readmemh("cmds.hex", cmds);
-        ewf = $fopen("ew_out.txt", "w");
+        statf = $fopen("status_out.txt", "w");
         awready = 0; wready = 0; bvalid = 0; arready = 0; rvalid = 0; rlast = 0;
         repeat (20) @(posedge clk);
         rst_n = 1;
@@ -145,8 +145,8 @@ module tb_npu;
         pc = 0;
         while (cmds[pc] !== 32'hFFFFFFFF) begin
             issue(cmds[pc], cmds[pc + 1], cmds[pc + 2]);
-            if (cmds[pc] == 32'h78) begin
-                $fdisplay(ewf, "%08x", out);
+            if (cmds[pc] == 32'h58) begin           // k-mask count
+                $fdisplay(statf, "%08x", out);
             end
             if (cmds[pc] == 32'h40 && out != 0) begin
                 $display("ERROR: NPU reported error flags %h", out);
@@ -156,10 +156,10 @@ module tb_npu;
         cycles = ($time - t0) / 10;
         $display("DONE cycles=%0d", cycles);
         // Explicit dump: xsim's $writememh mis-writes an array this large.
-        ewf2 = $fopen("mem_out.hex", "w");
-        for (di = 0; di < MEMW; di = di + 1) $fdisplay(ewf2, "%08x", mem[di]);
-        $fclose(ewf2);
-        $fclose(ewf);
+        fout = $fopen("mem_out.hex", "w");
+        for (di = 0; di < MEMW; di = di + 1) $fdisplay(fout, "%08x", mem[di]);
+        $fclose(fout);
+        $fclose(statf);
         $finish;
     end
 

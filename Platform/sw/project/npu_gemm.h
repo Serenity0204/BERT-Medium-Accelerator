@@ -9,18 +9,21 @@
 
 #include "cfu.h"
 
+// Output columns of the NPU's MAC array (parameter COLS in NPU.v).
+constexpr int kNpuCols = 24;
+
 // INT8 GEMM on the NPU:
 //   out[t][n] = clamp(out_offset + MultiplyByQuantizedMultiplier(
 //                 bias[n] + sum_k (x[t][k] + x_offset) * (W[n][k] + w_offset),
 //                 multiplier, shift), act_min, act_max)
 // x rows start every x_stride bytes. W is either row-major [N][K] (w_stride
 // bytes per row) or, with w_kmajor, [K][N] (w_stride bytes per k). With
-// w_kmajor and w_block != 0, W is stored per block of 16 output columns:
-// block j at w + j * w_block holds [K][16] (w_stride = 16, w 16-byte aligned),
-// and the NPU fetches runs of rows in single bursts.
-// With out_block != 0 the output is stored per block of 16 columns too: block j
-// at out + j * out_block, its rows out_stride (>= 16) bytes apart. With
-// out_stride 16 that is the w_block layout of a later k-major read.
+// w_kmajor and w_block != 0, W is stored per block of kNpuCols output columns:
+// block j at w + j * w_block holds [K][kNpuCols] (w_stride = kNpuCols, w
+// word-aligned), and the NPU fetches runs of rows in single bursts.
+// With out_block != 0 the output is stored per block of kNpuCols columns too:
+// block j at out + j * out_block, its rows out_stride (>= kNpuCols) bytes apart.
+// With out_stride kNpuCols that is the w_block layout of a later k-major read.
 struct NpuGemm
 {
     const int8_t* x;
@@ -52,7 +55,9 @@ void npu_cache_clean_range(const void* p, size_t bytes);
 // Queue the commands of one GEMM. With x_loaded, reuse the X rows already in
 // the NPU (same x, T and K as the previous GEMM, or rows a forwarding row job
 // left there: see npu_x_resident).
-void npu_gemm_issue(const NpuGemm& g, bool x_loaded = false);
+// `between` runs after each column block's commands are queued: work the CPU can
+// do in small pieces while the NPU computes (e.g. row-unit tables).
+void npu_gemm_issue(const NpuGemm& g, bool x_loaded = false, void (*between)() = nullptr);
 // Block until the NPU is idle. Returns false on an AXI error.
 bool npu_wait();
 // Clean, run, wait and invalidate the output.
@@ -70,30 +75,6 @@ bool npu_copy_rows_issue(const int8_t* src, int src_stride, int8_t* dst, int dst
 bool npu_copy_rows(const int8_t* src, int src_stride, int8_t* dst, int dst_stride,
                    int rows, int len, int piece = 32);
 
-// Elementwise unit: eight slots of quantized MUL / ADD / SUB / squared-difference.
-enum class EwMode : uint32_t { Mul = 0, Add = 1, Sub = 2, SquaredDiff = 3 };
-struct EwParams
-{
-    EwMode mode;
-    int32_t a_offset, b_offset;
-    int left_shift;                  // ADD/SUB/SQD input pre-shift
-    int32_t a_multiplier, a_shift;   // TFLite shift (<= 0)
-    int32_t b_multiplier, b_shift;
-    int32_t out_multiplier, out_shift;
-    int32_t out_offset, act_min, act_max;
-};
-// The unit computes (a' * m) << left_shift, exact while a' << left_shift fits in 32 bits.
-inline bool ew_supported(const EwParams& p)
-{
-#ifdef NPU_HOST_EMU
-    if (getenv("NPU_EMU_NO_EWU")) return false;
-#endif
-    return npu_gemm_enabled() && p.left_shift >= 0 && p.left_shift <= 21 &&
-           p.a_shift <= 0 && p.b_shift <= 0 && p.out_shift <= 31 && p.out_shift >= -31 &&
-           (p.mode == EwMode::Mul || p.out_shift <= 0);
-}
-void ew_config(int slot, const EwParams& p);
-
 // One NPU instruction (CUSTOM-0, funct3 = 4) with a compile-time funct7.
 template <int F7>
 inline uint32_t npu_op(uint32_t a, uint32_t b)
@@ -110,81 +91,20 @@ inline uint32_t npu_op(uint32_t a, uint32_t b)
 #endif
 }
 
-#define EW_PUSH(slot, a, b) npu_op<0x70 | (slot)>((a), (b))
-#define EW_POP() npu_op<0x78>(0, 0)
-
-// out[i] = op(a[i], b[i]) over n bytes (n % 4 == 0, word-aligned pointers).
-template <int Slot>
-inline void ew_run(const int8_t* a, const int8_t* b, int8_t* out, int n)
-{
-    const uint32_t* pa = reinterpret_cast<const uint32_t*>(a);
-    const uint32_t* pb = reinterpret_cast<const uint32_t*>(b);
-    uint32_t* po = reinterpret_cast<uint32_t*>(out);
-    int words = n >> 2;
-    while (words > 0)
-    {
-        const int chunk = words < 32 ? words : 32;
-        for (int i = 0; i < chunk; ++i) EW_PUSH(Slot, pa[i], pb[i]);
-        for (int i = 0; i < chunk; ++i) po[i] = EW_POP();
-        pa += chunk;
-        pb += chunk;
-        po += chunk;
-        words -= chunk;
-    }
-}
-
-// Same, with a scalar broadcast as the first operand.
-template <int Slot>
-inline void ew_run_scalar_a(int8_t a, const int8_t* b, int8_t* out, int n)
-{
-    const uint32_t aw = 0x01010101u * static_cast<uint8_t>(a);
-    const uint32_t* pb = reinterpret_cast<const uint32_t*>(b);
-    uint32_t* po = reinterpret_cast<uint32_t*>(out);
-    int words = n >> 2;
-    while (words > 0)
-    {
-        const int chunk = words < 32 ? words : 32;
-        for (int i = 0; i < chunk; ++i) EW_PUSH(Slot, aw, pb[i]);
-        for (int i = 0; i < chunk; ++i) po[i] = EW_POP();
-        pb += chunk;
-        po += chunk;
-        words -= chunk;
-    }
-}
-
-// Same, with a scalar broadcast as the second operand.
-template <int Slot>
-inline void ew_run_scalar_b(const int8_t* a, int8_t b, int8_t* out, int n)
-{
-    const uint32_t bw = 0x01010101u * static_cast<uint8_t>(b);
-    const uint32_t* pa = reinterpret_cast<const uint32_t*>(a);
-    uint32_t* po = reinterpret_cast<uint32_t*>(out);
-    int words = n >> 2;
-    while (words > 0)
-    {
-        const int chunk = words < 32 ? words : 32;
-        for (int i = 0; i < chunk; ++i) EW_PUSH(Slot, pa[i], bw);
-        for (int i = 0; i < chunk; ++i) po[i] = EW_POP();
-        pa += chunk;
-        po += chunk;
-        words -= chunk;
-    }
-}
-
 // LayerNorm (tables as for npu_row_ln_issue) of out-of-place ADD rows:
-// row r is LN(slot(a[r], b[r])), the elementwise slot computed in the row
-// unit, so the sum is never written to memory.
+// row r is LN(ADD(a[r], b[r])), the sum computed in the row unit (constants of
+// unit L, table 10), so it is never written to memory.
 // With fwd_x (rows <= 128), the output rows are also written into the GEMM X
 // buffer as rows of K = 4 * words: a GEMM on `out` may then skip its X load
 // (see npu_x_resident). With x_small too, they go to the small X buffer
 // instead, which only an ffx GEMM reads (see npu_x_resident_small).
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot, bool fwd_x = false,
+                          int out_stride, int rows, int words, bool fwd_x = false,
                           bool x_small = false);
 // Same with A rows gathered: row r of A starts at a + offset[r], the byte
 // offsets (word-aligned, < 16 MiB) written to table kRowAOffset beforehand; rows <= 128.
 bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
-                                 int rows, int words, int slot, bool fwd_x = false);
+                                 int rows, int words, bool fwd_x = false);
 // True when the X buffer holds rows [0, T) of x (row stride x_stride, row
 // length K) from a forwarding row job, so npu_gemm_issue(g, true) may use
 // them. Any GEMM that loads X ends it; so does npu_x_forget().
@@ -192,38 +112,33 @@ bool npu_x_resident(const int8_t* x, int x_stride, int K, int T);
 // The same for rows a row job left in the small X buffer.
 bool npu_x_resident_small(const int8_t* x, int x_stride, int K, int T);
 void npu_x_forget();
-// Row unit (DMA in and out, EW unit as the arithmetic pipeline).
+// Row unit (DMA in and out, fixed-function arithmetic units, npu_ew.v).
 // Tables: 0 mean thresholds, 1 variance thresholds, 2 inverse LUT (bit 8 =
 // valid), all indexed by int8 value + 128; 3 softmax column class (0..3);
 // 4 gamma words; 5 beta words; 6 softmax pre-table (class * 256 + score + 128);
 // 7 softmax exp0; 8 softmax accum (both indexed by max - value).
-// 10 and 11 select and feed the fast LayerNorm path: 10 holds the 24-bit
-// constants of the two MULs (run in front of the elementwise unit) and of the
-// second squared-difference unit, entry 15 turns the path on for the following
-// LN and ADD+LN jobs; 11 holds the scaled mean of that unit, two int16 per
-// entry (mean + 128 = 2i, 2i + 1). Constants as in npu_mq (npu_ew.v); software
-// must prove them against the TFLite arithmetic, and write entry 15 = 0 for a
-// LayerNorm it cannot.
+// 10 holds the constants of the LayerNorm steps and of the residual ADD, 11
+// and 12 the squared-difference unit's offsets and table (formats in npu_ew.v).
+// Software must prove them against the TFLite arithmetic. Write them only
+// while no row job is queued or running.
 enum NpuRowTable : uint32_t
 {
     kRowMeanThr = 0, kRowVarThr = 1, kRowInv = 2, kRowClass = 3, kRowGamma = 4, kRowBeta = 5,
     kRowPre = 6, kRowExp0 = 7, kRowAccum = 8,
     kRowAOffset = 9,   // byte offsets of gathered A rows (a_stride kRowGather)
-    kRowLnFast = 10, kRowLnSb = 11,
+    kRowLnConst = 10, kRowLnOffs = 11, kRowLnSqd = 12,
 };
 inline void npu_row_table(NpuRowTable table, int index, uint32_t value)
 {
     npu_op<0x60>(value, 0x80000000u | (static_cast<uint32_t>(table) << 16) | static_cast<uint32_t>(index));
 }
-// out[r] = slot(a[r], b[r]) over `rows` rows of `words` words. Rows must be
-// word-aligned; words <= 128, rows <= 255. Queues the job only. fwd_x and
-// x_small forward the output rows as for npu_row_add_ln_issue.
-bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                      int out_stride, int rows, int words, int slot, bool fwd_x = false,
-                      bool x_small = false);
-// Clean, run out[i] = slot(a[i], b[i]) over n bytes (n % 4 == 0, aligned), wait, invalidate.
-bool npu_row_ew(const int8_t* a, const int8_t* b, int8_t* out, int n, int slot);
-// LayerNorm job over `rows` rows of `words` words (EW slots 0..5, tables loaded).
+// out[r] = L(a[r], b[r]) = sat8((a * 2^23 + b * mb + C) >>> 23) (mb, C: table
+// 10) over `rows` rows of `words` words. Rows must be word-aligned;
+// words <= 128, rows <= 255. Queues the job only. fwd_x and x_small forward the
+// output rows as for npu_row_add_ln_issue.
+bool npu_row_add_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                       int out_stride, int rows, int words, bool fwd_x = false, bool x_small = false);
+// LayerNorm job over `rows` rows of `words` words (tables loaded).
 bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride, int rows, int words);
 // Softmax job over `rows` rows of `len` bytes (len <= 128, any alignment),
 // tables loaded. Queues the job only. monotone: every pre table row in use is
@@ -262,13 +177,5 @@ void npu_ffx_apply(int kfull);
 constexpr uint32_t kNpuErrLnInverse = 4;
 // Like npu_wait() but returns the raw error flags (0 = ok), without printing.
 uint32_t npu_wait_flags();
-
-namespace tflite
-{
-    struct ArithmeticParams;
-}
-// Slot parameters from TFLite ArithmeticParams.
-EwParams ew_params_mul(const tflite::ArithmeticParams& p);
-EwParams ew_params_addsub(const tflite::ArithmeticParams& p, EwMode mode);
 
 #endif

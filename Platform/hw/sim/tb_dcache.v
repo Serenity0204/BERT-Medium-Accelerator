@@ -12,7 +12,9 @@ module tb;
     reg [31:0] addr, wdata;
     reg [3:0] mask;
     reg req_rd, req_wr, inval, clean_all;
-    wire [31:0] rdata;
+    wire [31:0] data0, data1;
+    wire sel;
+    wire [31:0] rdata = sel ? data1 : data0;
     wire rdy, dvld, hit, clean_done;
     wire [1:0] exc;
     wire [31:0] mem_addr;
@@ -26,7 +28,7 @@ module tb;
         .cpu_daddr_i(addr), .cpu_idx_fast_i(addr[13:5]), .cpu_idx_slow_i(9'd0), .cpu_idx_sel_i(1'b0),
         .cpu_data_i(wdata), .mask_i(mask),
         .cpu_req_wr(req_wr), .cpu_req_rd(req_rd),
-        .cpu_data_o(rdata), .dcache_rdy_o(rdy), .dcache_data_vld_o(dvld), .d_exception(exc), .hit_o(hit),
+        .cpu_data0_o(data0), .cpu_data1_o(data1), .cpu_data_sel_o(sel), .dcache_rdy_o(rdy), .dcache_data_vld_o(dvld), .d_exception(exc), .hit_o(hit),
         .invalidate_i(inval), .flush_i(1'b0), .writeback_i(1'b0),
         .clean_all_i(clean_all), .clean_done_o(clean_done),
         .mem_addr(mem_addr),

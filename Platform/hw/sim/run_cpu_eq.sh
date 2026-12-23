@@ -25,9 +25,11 @@ for f in fs:
     s = open(f, errors="replace").read()
     open(f, "w").write(pat.sub(lambda m: m.group(1) + "_ref", s))
 PY
+# which register file the reference has, for tb_cpu_eq.v
+RF=; grep -q regs1 "$W/ref/Register_ref.v" && RF=-DREF_RAM
 DUT=$(ls "$S"/*.v "$S"/*.sv | grep -vE '/(SoC|BootROM)\.v$')
 verilator --binary --timing -Wno-fatal -O3 --x-assign 0 --top-module tb -Mdir "$W/obj" -j 4 \
-    +incdir+"$S" +incdir+"$SIM/../srcs/sources_1" -DFWD_CHECK tb_cpu_eq.v "$W"/ref/* $DUT > "$W/build.log" 2>&1 ||
+    +incdir+"$S" +incdir+"$SIM/../srcs/sources_1" -DFWD_CHECK $RF tb_cpu_eq.v "$W"/ref/* $DUT > "$W/build.log" 2>&1 ||
     { grep -m20 -A5 Error "$W/build.log"; exit 1; }
 for s in "${@:-1}"; do
     python3 gen_cpu.py "$s" "$W/prog$s.hex"

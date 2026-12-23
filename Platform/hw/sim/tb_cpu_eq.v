@@ -96,6 +96,15 @@ module tb;
     function [31:0] dut_reg(input [31:0] ram, input integer i);
         dut_reg = u_dut.u_Backend.m_Register.vld[i] ? ram : i == 2 ? 32'd65536 : 32'd0;
     endfunction
+    // the reference's register i: its flip-flop array, or (REF_RAM) its RAMs
+    function [31:0] ref_reg(input integer i);
+`ifdef REF_RAM
+        ref_reg = u_ref.u_Backend.m_Register.vld[i] ? u_ref.u_Backend.m_Register.regs1[i] :
+                  i == 2 ? 32'd65536 : 32'd0;
+`else
+        ref_reg = u_ref.u_Backend.m_Register.regs[i];
+`endif
+    endfunction
 
     // register writes, as the register file takes them
     always @(negedge clk) if (rst_n) begin
@@ -199,8 +208,8 @@ module tb;
             if (u_ref.u_Backend.m_EX.EX_fwd1_sel == 0) n_fwd_wb = n_fwd_wb + 1;
             if (cyc % 4096 == 0)
                 for (i = 0; i < 32; i = i + 1)
-                    if (u_ref.u_Backend.m_Register.regs[i] !== dut_reg(u_dut.u_Backend.m_Register.regs1[i], i) ||
-                        u_ref.u_Backend.m_Register.regs[i] !== dut_reg(u_dut.u_Backend.m_Register.regs2[i], i))
+                    if (ref_reg(i) !== dut_reg(u_dut.u_Backend.m_Register.regs1[i], i) ||
+                        ref_reg(i) !== dut_reg(u_dut.u_Backend.m_Register.regs2[i], i))
                         fail("regfile");
         end
         $display("seed=%0d cycles=%0d regwrites=%0d redirects=%0d loads=%0d stores=%0d mul=%0d div=%0d imiss=%0d dmiss=%0d wback=%0d mmio=%0d npu=%0d fencei=%0d ras_pred=%0d wb_fwd_cyc=%0d iq_full_cyc=%0d resets=%0d rst_read_cyc=%0d btb_hit_cyc=%0d btb_updates=%0d errors=%0d",

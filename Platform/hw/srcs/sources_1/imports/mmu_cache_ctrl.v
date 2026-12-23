@@ -15,11 +15,14 @@ module mmu_cache_ctrl (
     ,input mmu_cachable_i
     ,input mmu_d_oper_i
     ,output dcache_valid_o
-    ,output reg [31:0] dcache_wb_data_o
+    ,output [31:0] dcache_wb_data_o
 
     // dcache 
     ,input dcache_mmu_valid_i
-    ,input [31:0] dcache_wb_data_i
+    // the response word: the two ways' words and the way select
+    ,input [31:0] dcache_wb_data0_i
+    ,input [31:0] dcache_wb_data1_i
+    ,input dcache_wb_sel_i
     ,output mmu_dcache_rd_o
     ,output mmu_dcache_wr_o
     ,output reg [31:0] mmu_dcache_addr_o
@@ -45,6 +48,12 @@ reg [FSM_W-1:0] fsm_d_state_pre, fsm_d_state, fsm_d_state_next;
 reg dcache_rd_r, dcache_wr_r;
 reg cachable_r;
 reg d_oper_r;
+
+// The way is selected after the registers, so the late tag compare
+// (dcache_wb_sel_i) only reaches one flip-flop.
+reg [31:0] wb_data0_r, wb_data1_r;
+reg wb_sel_r;
+assign dcache_wb_data_o = wb_sel_r ? wb_data1_r : wb_data0_r;
 
 assign mmu_dcachable_o = cachable_r;
 
@@ -95,7 +104,9 @@ always @(posedge clk_i or negedge rst_i)begin
     if(~rst_i)begin
         dcache_rd_r <= 1'b0;
         dcache_wr_r <= 1'b0;
-        dcache_wb_data_o <= 32'b0;
+        wb_data0_r <= 32'b0;
+        wb_data1_r <= 32'b0;
+        wb_sel_r <= 1'b0;
         mmu_dcache_addr_o <= 32'b0;
         mmu_dcache_wr_data_o <= 32'b0;
         mmu_dcache_mask_o <= 4'b0;
@@ -104,7 +115,9 @@ always @(posedge clk_i or negedge rst_i)begin
     end else begin
         dcache_rd_r <= mmu_dcache_rd_i;
         dcache_wr_r <= mmu_dcache_wr_i;
-        dcache_wb_data_o <= dcache_wb_data_i;
+        wb_data0_r <= dcache_wb_data0_i;
+        wb_data1_r <= dcache_wb_data1_i;
+        wb_sel_r <= dcache_wb_sel_i;
         mmu_dcache_addr_o <= mmu_dcache_addr_i;
         mmu_dcache_wr_data_o <= mmu_dcache_wr_data_i;
         mmu_dcache_mask_o <= mmu_dcache_mask_i;

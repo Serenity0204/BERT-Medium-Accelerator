@@ -1,14 +1,16 @@
-// Write DMA. Takes finished output rows (up to 16 INT8 values at any byte
+// Write DMA. Takes finished output rows (up to COLS INT8 values at any byte
 // address) and writes them to DDR with byte strobes, splitting a row at a 4 KB
 // boundary. Several write bursts may wait for their B response at once.
 // Rows wait in a two-entry queue; the burst engine starts the next row in the
 // cycle its current row finishes, so W beats stream back to back.
-module npu_writer (
+module npu_writer #(
+    parameter COLS = 24                 // longest row: 16, 20 or 24 bytes
+) (
     input clk,
     input rst_n,
     input row_valid,
     input [31:0] row_addr,
-    input [127:0] row_data,
+    input [8*COLS-1:0] row_data,
     input [4:0] row_vc,
     output row_ready,
 
@@ -29,9 +31,10 @@ module npu_writer (
     output reg err_pulse
 );
     localparam S_IDLE = 1'b0, S_BURST = 1'b1;
+    localparam NW = COLS / 4 + 1;       // most words a misaligned row covers
     reg state;
-    reg [159:0] data;
-    reg [19:0] strb;
+    reg [32*NW-1:0] data;
+    reg [4*NW-1:0] strb;
     reg [2:0] nwords;
     reg [29:0] wa;
     reg [2:0] wi;
@@ -41,15 +44,15 @@ module npu_writer (
     reg [4:0] outstanding;
 
     // input queue: {vc, addr, data}
-    reg [164:0] q [0:1];
+    reg [8*COLS+36:0] q [0:1];
     reg q_wp, q_rp;
     reg [1:0] q_n;
     assign row_ready = q_n != 2'd2;
     wire q_push = row_valid && row_ready;
-    wire [164:0] head = q[q_rp];
-    wire [127:0] h_data = head[127:0];
-    wire [31:0] h_addr = head[159:128];
-    wire [4:0] h_vc = head[164:160];
+    wire [8*COLS+36:0] head = q[q_rp];
+    wire [8*COLS-1:0] h_data = head[8*COLS-1:0];
+    wire [31:0] h_addr = head[8*COLS+31:8*COLS];
+    wire [4:0] h_vc = head[8*COLS+36:8*COLS+32];
 
     wire [1:0] mis = h_addr[1:0];
     wire [5:0] total = {4'd0, mis} + {1'b0, h_vc} + 6'd3;
@@ -114,7 +117,7 @@ module npu_writer (
             end
             if (take) begin
                 data <= {32'd0, h_data} << (8 * mis);
-                strb <= ((20'd1 << h_vc) - 20'd1) << mis;
+                strb <= (({{4*NW-1{1'b0}}, 1'b1} << h_vc) - 1'b1) << mis;
                 nwords <= nw;
                 wa <= h_addr[31:2];
                 wi <= 0;

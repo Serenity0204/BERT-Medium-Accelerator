@@ -1,218 +1,118 @@
-// Four-lane INT8 elementwise unit for the quantized MUL, ADD, SUB and
-// squared-difference steps used by LayerNorm, residual ADD and similar ops.
-// Every step is built from one primitive that matches TFLite's double rounding:
-//   QM(x, L, m, R) = RoundingDivideByPOT(SaturatingRoundingDoublingHighMul(x << L, m), R)
+// Fixed-function elementwise units of the row unit (npu_row.v). Each computes
+// one quantized step of ADD + LayerNorm with constants that software derives
+// from the TFLite parameters and proves equal to the reference arithmetic over
+// the whole operand range (bert_fusions.cc). All work on four INT8 lanes
+// (Q: eight).
 //
-//   a' = a + oa, b' = b + ob
-//   MUL: raw = a' * b'
-//   ADD: raw = QM(a', L1, m1, R1) + QM(b', L1, m2, R2)
-//   SUB: raw = QM(a', L1, m1, R1) - QM(b', L1, m2, R2)
-//   SQD: raw = (QM(a', ...) - QM(b', ...))^2
-//   out = clamp(QM(raw, Lo, mo, Ro) + zo, min, max)
+//   A (npu_ea)  sat8((a * ma + b * mb + C) >>> 23): SUB (offset), ADD (output)
+//               and PASS (result = a)
+//   L (npu_res) sat8((a * 2^23 + b * mb + C) >>> 23): the residual ADD, while
+//               the B row loads
+//   M (npu_mq)  sat8(((a + oa) * (b + ob) * m + C) >>> S): the three MULs, in
+//               front of A
+//   Q (npu_mq)  min(255, f(|64 * (x + oa) - sb[mean]|)) - 128: the squared
+//               differences, summed
 //
-// Eight parameter slots. push() enters four lane pairs; results come out in
-// order through a FIFO that pop() reads.
-module npu_ew (
+// Table 10, by index (write only while the row unit is idle):
+//   0, 1, 2     M: m of set 0 (mean * gain), 1 (x * gain), 2 (inv * gamma)
+//   3 + 2k, 4 + 2k   M: C of set k (low, high word)
+//   9, 10, 11   M: C[39:24] of set 0, 1, 2 for negative products
+//   12, 13, 14  M: {ob[25:16], oa[9:0]} of set 0, 1, 2
+//   15          M: {sel2[11:8], sel1[7:4], sel0[3:0]}, S = 27 + sel
+//   16 .. 19    A, SUB: ma, mb (25 bits), C (low word, bits [39:32])
+//   20 .. 23    A, ADD: the same
+//   24 .. 26    L: mb, C (low word, bits [39:32])
+// Table 11: 64 * oa - sb[mean] of Q, two int16 per word (index i: mean + 128 =
+// 2i, 2i + 1).
+// Table 12: the squared difference of Q by |d| >> 4, two entries {v0[7:0], t[3:0]}
+// per word (bits [11:0]: index 2i, bits [27:16]: 2i + 1): the result is v0,
+// plus one if t != 0 and |d|[3:0] >= t; |d| >= 2^14 gives 255.
+
+// Unit A. push() enters four lane pairs with a constant set (0 SUB, 1 ADD,
+// 2 PASS); results come out in order through a FIFO that pop() reads. Two DSPs
+// per lane, cascaded.
+module npu_ea (
     input clk,
     input rst_n,
-    input cfg_we,
-    input [2:0] cfg_slot,
-    input [3:0] cfg_field,
-    input [31:0] cfg_value,
+    input tab_we,
+    input [3:0] tab_sel,
+    input [9:0] tab_idx,
+    input [31:0] tab_val,
     input push,
-    input [2:0] slot,
+    input [1:0] set,
     input [31:0] a4,
     input [31:0] b4,
     output can_push,
     output can_push_far,  // room also for the items still in npu_mq's multiply unit
     input pop,
     output [31:0] result,
-    output [11:0] result_sum,   // signed sum of result's four bytes
     output has_result
 );
-    localparam MUL = 2'd0, ADD = 2'd1, SUB = 2'd2, SQD = 2'd3;
-    reg signed [9:0] p_oa [0:7], p_ob [0:7];
-    reg [4:0] p_l1 [0:7], p_r1 [0:7], p_r2 [0:7], p_lo [0:7], p_ro [0:7];
-    reg signed [31:0] p_m1 [0:7], p_m2 [0:7], p_mo [0:7], p_zo [0:7], p_min [0:7], p_max [0:7];
-    reg [1:0] p_mode [0:7];
-
+    reg signed [24:0] p_ma [0:1], p_mb [0:1];
+    reg [39:0] p_c [0:1];
+    wire we = tab_we && tab_sel == 4'd10 && tab_idx[4:3] == 2'b10;   // entries 16 .. 23
     always @(posedge clk) begin
-        if (cfg_we) begin
-            case (cfg_field)
-                4'd0: p_oa[cfg_slot] <= cfg_value[9:0];
-                4'd1: p_ob[cfg_slot] <= cfg_value[9:0];
-                4'd2: p_l1[cfg_slot] <= cfg_value[4:0];
-                4'd3: p_m1[cfg_slot] <= cfg_value;
-                4'd4: p_r1[cfg_slot] <= cfg_value[4:0];
-                4'd5: p_m2[cfg_slot] <= cfg_value;
-                4'd6: p_r2[cfg_slot] <= cfg_value[4:0];
-                4'd7: p_lo[cfg_slot] <= cfg_value[4:0];
-                4'd8: p_mo[cfg_slot] <= cfg_value;
-                4'd9: p_ro[cfg_slot] <= cfg_value[4:0];
-                4'd10: p_zo[cfg_slot] <= cfg_value;
-                4'd11: p_min[cfg_slot] <= cfg_value;
-                4'd12: p_max[cfg_slot] <= cfg_value;
-                4'd13: p_mode[cfg_slot] <= cfg_value[1:0];
-                default: ;
+        if (we) begin
+            case (tab_idx[1:0])
+                2'd0: p_ma[tab_idx[2]] <= tab_val[24:0];
+                2'd1: p_mb[tab_idx[2]] <= tab_val[24:0];
+                2'd2: p_c[tab_idx[2]][31:0] <= tab_val;
+                default: p_c[tab_idx[2]][39:32] <= tab_val[7:0];
             endcase
         end
     end
 
-    function signed [31:0] srdhm_finish(input signed [63:0] p);
-        reg signed [63:0] t, u;
-        begin
-            t = p + (p >= 0 ? 64'sd1073741824 : -64'sd1073741823);
-            u = t + (t < 0 ? 64'sd2147483647 : 64'sd0);
-            srdhm_finish = u[62:31];
-        end
-    endfunction
-
-
-    // rdbp with the mask (1 << e) - 1 supplied by the caller
-    function signed [31:0] rdbp_m(input signed [31:0] x, input [4:0] e, input signed [31:0] mask);
-        reg signed [31:0] rem, thr, shr;
-        begin
-            rem = x & mask;
-            thr = (mask >>> 1) + $signed({31'd0, x[31]});
-            shr = x >>> e;
-            rdbp_m = shr + $signed({31'd0, rem > thr});
-        end
-    endfunction
-    // ---------------- pipeline ----------------
-    // The slot index travels with each item; parameters are read from the slot
-    // registers at the stage that needs them (software does not reconfigure a
-    // slot while its items are in flight). Input scaling uses
-    // (a' << L1) * m1 == (a' * m1) << L1, exact while a' << L1 fits in 32 bits
-    // (L1 <= 21, checked by software), so the multiplier is only 10 x 32 bits.
-    localparam DEPTH = 13;
-    reg [DEPTH:1] v;
-    // Input register (S0): the operands come straight from the row unit's
-    // buffer reads or the CFU, so S1's offset add starts from a register.
-    // can_push counts an item as in flight from push() on, so the extra stage
-    // needs no change there.
-    reg push_q;
-    reg [2:0] slot_q;
-    reg [31:0] a4_q, b4_q;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) push_q <= 1'b0;
-        else push_q <= push;
-    end
-    always @(posedge clk) begin
-        slot_q <= slot;
-        a4_q <= a4;
-        b4_q <= b4;
-    end
-    reg [2:0] sl [1:DEPTH];
-
-    reg signed [9:0] s1a [0:3], s1b [0:3];
-    reg signed [41:0] s2a [0:3], s2b [0:3];
-    reg signed [19:0] s2p [0:3], s3p [0:3], s4p [0:3], s5p [0:3];
-    reg signed [63:0] s3a [0:3], s3b [0:3];
-    reg signed [31:0] s4a [0:3], s4b [0:3];
-    reg signed [31:0] s5a [0:3], s5b [0:3];
-    reg signed [31:0] s6r [0:3];
-    reg signed [31:0] s7q [0:3];
-    reg signed [31:0] s8x [0:3];
-    reg signed [63:0] s9m [0:3], s10m [0:3];
-    reg signed [31:0] s11t [0:3];
-    reg signed [31:0] s12q [0:3];
-    reg [7:0] s13o [0:3];
-
-    integer i;
+    // Stages: 1 operands and the set's constants, 2 product a * ma, 3 plus C,
+    // product b * mb, 4 their sum, 5 saturate.
+    reg [5:1] v;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) v <= 0;
-        else v <= {v[DEPTH-1:1], push_q};
+        else v <= {v[4:1], push};
     end
-
-    // Shift amounts and masks of the two rounding stages (S5, S12), read from
-    // the slot one stage early (the slot moves one stage every cycle), so the
-    // slot-table read and the mask are not in front of the rounding.
-    reg [4:0] e_r1, e_r2, e_ro;
-    reg signed [31:0] k_r1, k_r2, k_ro;
-    // Output zero point and clamp bounds of S13, likewise read one stage early.
-    reg signed [31:0] z_zo, z_min, z_max;
-    // The multipliers' slot-table reads, likewise one stage early: table mux ->
-    // DSP was one path (95 MHz).
-    reg signed [31:0] m1_q, m2_q, mo_q;
+    reg [31:0] a1, b1, b2;
+    reg signed [24:0] ma1, mb1, mb2;
+    reg signed [39:0] c1, c2;
     always @(posedge clk) begin
-        m1_q <= p_m1[slot_q];
-        m2_q <= p_m2[slot_q];
-        mo_q <= p_mo[sl[7]];
-        e_r1 <= p_r1[sl[3]];
-        e_r2 <= p_r2[sl[3]];
-        e_ro <= p_ro[sl[10]];
-        k_r1 <= (32'sd1 <<< p_r1[sl[3]]) - 32'sd1;
-        k_r2 <= (32'sd1 <<< p_r2[sl[3]]) - 32'sd1;
-        k_ro <= (32'sd1 <<< p_ro[sl[10]]) - 32'sd1;
-        z_zo <= p_zo[sl[11]];
-        z_min <= p_min[sl[11]];
-        z_max <= p_max[sl[11]];
+        a1 <= a4;
+        b1 <= b4;
+        ma1 <= set[1] ? 25'sh0800000 : p_ma[set[0]];
+        mb1 <= set[1] ? 25'sd0 : p_mb[set[0]];
+        c1 <= set[1] ? 40'sd0 : p_c[set[0]];
+        b2 <= b1;
+        mb2 <= mb1;
+        c2 <= c1;
     end
-    reg signed [31:0] raw2;
-    reg signed [31:0] o_full, o_lo;
-    always @(posedge clk) begin
-        sl[1] <= slot_q;
-        for (i = 2; i <= DEPTH; i = i + 1) sl[i] <= sl[i - 1];
-        for (i = 0; i < 4; i = i + 1) begin
-            // S1: operand offsets
-            s1a[i] <= $signed({{2{a4_q[8*i + 7]}}, a4_q[8*i +: 8]}) + p_oa[slot_q];
-            s1b[i] <= $signed({{2{b4_q[8*i + 7]}}, b4_q[8*i +: 8]}) + p_ob[slot_q];
-            // S2: products
-            s2a[i] <= s1a[i] * m1_q;
-            s2b[i] <= s1b[i] * m2_q;
-            s2p[i] <= s1a[i] * s1b[i];
-            // S3: input pre-shift
-            s3a[i] <= {{22{s2a[i][41]}}, s2a[i]} <<< p_l1[sl[2]];
-            s3b[i] <= {{22{s2b[i][41]}}, s2b[i]} <<< p_l1[sl[2]];
-            s3p[i] <= s2p[i];
-            // S4, S5: rounding high multiply, rounding shift
-            s4a[i] <= srdhm_finish(s3a[i]);
-            s4b[i] <= srdhm_finish(s3b[i]);
-            s4p[i] <= s3p[i];
-            s5a[i] <= rdbp_m(s4a[i], e_r1, k_r1);
-            s5b[i] <= rdbp_m(s4b[i], e_r2, k_r2);
-            s5p[i] <= s4p[i];
-            // S6: combine
-            case (p_mode[sl[5]])
-                MUL: s6r[i] <= {{12{s5p[i][19]}}, s5p[i]};
-                ADD: s6r[i] <= s5a[i] + s5b[i];
-                default: s6r[i] <= s5a[i] - s5b[i];
-            endcase
-            // S7: square; S8: output pre-shift (split so the square's DSP
-            // cascade does not feed the shifter and the next DSP in one cycle)
-            raw2 = p_mode[sl[6]] == SQD ? s6r[i] * s6r[i] : s6r[i];
-            s7q[i] <= raw2;
-            s8x[i] <= s7q[i] <<< p_lo[sl[7]];
-            // S9, S10: output multiply (two register stages for the DSP cascade)
-            s9m[i] <= s8x[i] * mo_q;
-            s10m[i] <= s9m[i];
-            // S11, S12, S13
-            s11t[i] <= srdhm_finish(s10m[i]);
-            s12q[i] <= rdbp_m(s11t[i], e_ro, k_ro);
-            o_full = s12q[i] + z_zo;
-            o_lo = o_full < z_min ? z_min : o_full;
-            s13o[i] <= (o_lo > z_max ? z_max : o_lo);
+    wire [31:0] o4;
+    genvar g;
+    generate
+        for (g = 0; g < 4; g = g + 1) begin : alane
+            (* use_dsp = "yes" *) reg signed [32:0] m_a, m_b;
+            reg signed [47:0] p_a, p_b;
+            reg [7:0] o;
+            wire fits = p_b[47:30] == {18{p_b[47]}};
+            always @(posedge clk) begin
+                m_a <= ma1 * $signed(a1[8*g +: 8]);
+                p_a <= m_a + c2;
+                m_b <= mb2 * $signed(b2[8*g +: 8]);
+                p_b <= p_a + m_b;
+                o <= fits ? p_b[30:23] : {p_b[47], {7{~p_b[47]}}};
+            end
+            assign o4[8*g +: 8] = o;
         end
-    end
+    endgenerate
 
     // ---------------- result FIFO ----------------
     localparam FD = 32;
     reg [31:0] fifo [0:FD-1];
-    // Each entry's byte sum is stored with it, so a reader that accumulates
-    // row sums (npu_row.v) does not add the bytes after the FIFO read.
-    reg [11:0] fsum [0:FD-1];
-    wire [11:0] s13_sum = {{4{s13o[0][7]}}, s13o[0]} + {{4{s13o[1][7]}}, s13o[1]} +
-                          {{4{s13o[2][7]}}, s13o[2]} + {{4{s13o[3][7]}}, s13o[3]};
     reg [4:0] f_wr, f_rd;
     reg [5:0] f_count;
     reg [4:0] inflight;
-    wire done_s = v[DEPTH];
+    wire done_s = v[5];
     assign can_push = {1'd0, inflight} + f_count < FD;
     // npu_mq holds at most 10 items that become pushes later
     assign can_push_far = {1'd0, inflight} + f_count < FD - 11;
     assign has_result = f_count != 0;
     assign result = fifo[f_rd];
-    assign result_sum = fsum[f_rd];
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             f_wr <= 0;
@@ -221,8 +121,7 @@ module npu_ew (
             inflight <= 0;
         end else begin
             if (done_s) begin
-                fifo[f_wr] <= {s13o[3], s13o[2], s13o[1], s13o[0]};
-                fsum[f_wr] <= s13_sum;
+                fifo[f_wr] <= o4;
                 f_wr <= f_wr + 5'd1;
             end
             if (pop) f_rd <= f_rd + 5'd1;
@@ -232,29 +131,110 @@ module npu_ew (
     end
 endmodule
 
-// Fast LayerNorm arithmetic for npu_row.v, beside the EW unit.
+// Unit L. in_v enters four byte pairs with the buffer word they belong to; the
+// sum comes out five cycles later (out_*), its signed byte sum one cycle after
+// that (sum_*). One DSP per lane: a * 2^23 and C's part above bit 22 go into
+// the DSP's C input, added before it, and C[22:0] below them.
+module npu_res (
+    input clk,
+    input rst_n,
+    input tab_we,
+    input [3:0] tab_sel,
+    input [9:0] tab_idx,
+    input [31:0] tab_val,
+    input in_v,
+    input [1:0] in_buf,
+    input [6:0] in_addr,
+    input [31:0] a4,
+    input [31:0] b4,
+    output busy,
+    output out_v,
+    output [1:0] out_buf,
+    output [6:0] out_addr,
+    output [31:0] out_data,
+    output reg sum_v,
+    output reg [1:0] sum_buf,
+    output reg signed [11:0] sum
+);
+    reg signed [24:0] p_mb;
+    reg [39:0] p_c;
+    always @(posedge clk) begin
+        if (tab_we && tab_sel == 4'd10) begin
+            if (tab_idx[4:0] == 5'd24) p_mb <= tab_val[24:0];
+            if (tab_idx[4:0] == 5'd25) p_c[31:0] <= tab_val;
+            if (tab_idx[4:0] == 5'd26) p_c[39:32] <= tab_val[7:0];
+        end
+    end
+    wire signed [16:0] c_hi = p_c[39:23];
+
+    // Stages: 1 operands, 2 a + c_hi, 3 product, 4 sum, 5 saturate.
+    reg [5:1] v;
+    reg [9:0] vb;           // buffers of stages 1 .. 5
+    reg [34:0] ad;          // ... and their addresses
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) v <= 0;
+        else v <= {v[4:1], in_v};
+    end
+    always @(posedge clk) begin
+        vb <= {vb[7:0], in_buf};
+        ad <= {ad[27:0], in_addr};
+    end
+    reg [31:0] a1, b1, b2;
+    reg signed [24:0] mb2;
+    always @(posedge clk) begin
+        a1 <= a4;
+        b1 <= b4;
+        b2 <= b1;
+        mb2 <= p_mb;
+    end
+    genvar g;
+    generate
+        for (g = 0; g < 4; g = g + 1) begin : llane
+            reg signed [17:0] ci;
+            reg signed [47:0] cin, p;
+            (* use_dsp = "yes" *) reg signed [32:0] m;
+            reg [7:0] o;
+            wire fits = p[47:30] == {18{p[47]}};
+            always @(posedge clk) begin
+                ci <= $signed(a1[8*g +: 8]) + c_hi;
+                cin <= $signed({ci, p_c[22:0]});
+                m <= mb2 * $signed(b2[8*g +: 8]);
+                p <= m + cin;
+                o <= fits ? p[30:23] : {p[47], {7{~p[47]}}};
+            end
+            assign out_data[8*g +: 8] = o;
+        end
+    endgenerate
+    assign out_v = v[5];
+    assign out_buf = vb[9:8];
+    assign out_addr = ad[34:28];
+    assign busy = in_v || |v || sum_v;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) sum_v <= 1'b0;
+        else sum_v <= out_v;
+    end
+    always @(posedge clk) begin
+        sum_buf <= out_buf;
+        sum <= $signed({{4{out_data[7]}}, out_data[7:0]}) + $signed({{4{out_data[15]}}, out_data[15:8]}) +
+               $signed({{4{out_data[23]}}, out_data[23:16]}) + $signed({{4{out_data[31]}}, out_data[31:24]});
+    end
+endmodule
+
+// Units M and Q.
 //
-// M: four lanes of y = sat8(((a + oa) * (b + ob) * m + C) >>> S), the MUL slot
-// of TFLite with a 24-bit constant, in front of the EW unit: it feeds the SUB
-// (offset) and ADD (output) passes, so each needs no pass of its own for its
-// MUL. Two register sets: set 0 for MUL(mean, gain), set 1 for MUL(x, gain).
-// The other EW operand c is delayed alongside, and both leave together.
-// S = 27 + sel. TFLite's rounding of a negative product is one half unit of its
-// first rounding below that of a positive one, so C differs with the sign of
-// the product in bits [39:24] only.
+// M: four lanes of y = sat8(((a + oa) * (b + ob) * m + C) >>> S), the MUL of
+// TFLite with a 24-bit constant, in front of unit A, which gets (c, y) for set
+// 0, (y, c) for set 1 and y for set 2 (A passes it). Three register sets. The
+// other A operand c is delayed alongside, and both leave together. TFLite's
+// rounding of a negative product is one half unit of its first rounding below
+// that of a positive one, so C differs with the sign of the product in bits
+// [39:24] only.
 //
-// Q: four lanes of the squared difference (slot 0) for the other half of a row:
-//   d = ((x + oa) << 6) - sb[mean],  out = min(255, (d * d * m + C) >> S) - 128
-// summed into acc, S = 40 + sel. sb[mean] is the scaled (mean + ob).
-//
-// Software derives m and C from the TFLite parameters and checks them against
-// the reference over the whole operand range (bert_fusions.cc, LnFastBuild).
-//
-// Table 10, by index: 0, 1 m of set 0, 1; 2, 3 C of set 0 (low, high word);
-// 4, 5 C of set 1; 6, 7 C[39:24] of set 0, 1 for negative products;
-// 8, 9 {ob[25:16], oa[9:0]} of set 0, 1; 10 {sel1[7:4], sel0[3:0]};
-// 11 Q m; 12, 13 Q C; 14 {Q sel[18:16], Q oa[9:0]}; 15 bit 0: fast path on.
-// Table 11: sb, two 16-bit values per word (index i: mean + 128 = 2i, 2i + 1).
+// Q: eight lanes of the squared difference, two words per cycle:
+//   d = 64 * x + (64 * oa - sb[mean]),  out = f(|d|) - 128, summed into acc
+// with f from table 12 (two lanes share one block RAM through its two ports).
+// q_two: the second word belongs to the row.
 module npu_mq (
     input clk,
     input rst_n,
@@ -262,82 +242,58 @@ module npu_mq (
     input [3:0] tab_sel,
     input [9:0] tab_idx,
     input [31:0] tab_val,
-    output reg fast,
 
     input m_issue,
-    input m_set,
+    input [1:0] m_set,
     input [31:0] m_a,
     input [31:0] m_b,
     input [31:0] m_c,
     output m_busy,
     output mo_valid,
-    output mo_set,
-    output reg [31:0] mo_a,   // EW operands: set 0 (c, y), set 1 (y, c)
+    output [1:0] mo_set,
+    output reg [31:0] mo_a,
     output reg [31:0] mo_b,
 
     input [7:0] mean,         // int8
     input q_clear,
     input q_issue,
-    input [31:0] q_x,
+    input q_two,
+    input [31:0] q_x0,
+    input [31:0] q_x1,
     output q_busy,
     output reg signed [17:0] q_acc
 );
-    reg [23:0] pm0, pm1, qm;
-    reg [47:0] pc0, pc1, qc;
-    reg [15:0] pn0, pn1;
-    reg signed [9:0] oa0, ob0, oa1, ob1, qoa;
-    reg [3:0] sel0, sel1;
-    reg [2:0] qsel;
+    reg [23:0] pm [0:2];
+    reg [47:0] pc [0:2];
+    reg [15:0] pn [0:2];
+    reg signed [9:0] oa [0:2], ob [0:2];
+    reg [3:0] sel [0:2];
     wire we10 = tab_we && tab_sel == 4'd10;
+    integer t;
     always @(posedge clk) begin
-        if (we10) begin
-            case (tab_idx[3:0])
-                4'd0: pm0 <= tab_val[23:0];
-                4'd1: pm1 <= tab_val[23:0];
-                4'd2: pc0[31:0] <= tab_val;
-                4'd3: pc0[47:32] <= tab_val[15:0];
-                4'd4: pc1[31:0] <= tab_val;
-                4'd5: pc1[47:32] <= tab_val[15:0];
-                4'd6: pn0 <= tab_val[15:0];
-                4'd7: pn1 <= tab_val[15:0];
-                4'd8: {ob0, oa0} <= {tab_val[25:16], tab_val[9:0]};
-                4'd9: {ob1, oa1} <= {tab_val[25:16], tab_val[9:0]};
-                4'd10: {sel1, sel0} <= tab_val[7:0];
-                4'd11: qm <= tab_val[23:0];
-                4'd12: qc[31:0] <= tab_val;
-                4'd13: qc[47:32] <= tab_val[15:0];
-                4'd14: {qsel, qoa} <= {tab_val[18:16], tab_val[9:0]};
-                default: ;
-            endcase
+        for (t = 0; t < 3; t = t + 1) begin
+            if (we10 && tab_idx[4:0] == t) pm[t] <= tab_val[23:0];
+            if (we10 && tab_idx[4:0] == 3 + 2 * t) pc[t][31:0] <= tab_val;
+            if (we10 && tab_idx[4:0] == 4 + 2 * t) pc[t][47:32] <= tab_val[15:0];
+            if (we10 && tab_idx[4:0] == 9 + t) pn[t] <= tab_val[15:0];
+            if (we10 && tab_idx[4:0] == 12 + t) {ob[t], oa[t]} <= {tab_val[25:16], tab_val[9:0]};
+            if (we10 && tab_idx[4:0] == 5'd15) sel[t] <= tab_val[4 * t +: 4];
         end
-    end
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) fast <= 1'b0;
-        else if (we10 && tab_idx[3:0] == 4'd15) fast <= tab_val[0];
-    end
-
-    // sb, in two halves so that one table write fills two entries
-    reg [15:0] sbl [0:127];
-    reg [15:0] sbh [0:127];
-    wire [7:0] mi = mean ^ 8'h80;
-    reg signed [15:0] sb_r;
-    always @(posedge clk) begin
-        if (tab_we && tab_sel == 4'd11) begin
-            sbl[tab_idx[6:0]] <= tab_val[15:0];
-            sbh[tab_idx[6:0]] <= tab_val[31:16];
-        end
-        sb_r <= mi[0] ? sbh[mi[7:1]] : sbl[mi[7:1]];
     end
 
     // ---------------- M ----------------
     // mv[k]: stage k holds an item. ms[k]: its register set.
     reg [9:0] mv;
-    reg [9:0] ms;
+    reg [1:0] ms [0:9];
+    integer k;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) mv <= 0;
         else mv <= {mv[8:0], m_issue};
     end
-    always @(posedge clk) ms <= {ms[8:0], m_set};
+    always @(posedge clk) begin
+        ms[0] <= m_set;
+        for (k = 1; k < 10; k = k + 1) ms[k] <= ms[k - 1];
+    end
     assign m_busy = |mv;
     assign mo_valid = mv[9];
     assign mo_set = ms[9];
@@ -348,15 +304,14 @@ module npu_mq (
         b_q <= m_b;
     end
     reg [31:0] cd [0:8];   // c, delayed to the output register (shift-register LUTs)
-    integer k;
     always @(posedge clk) begin
         cd[0] <= m_c;
         for (k = 1; k < 9; k = k + 1) cd[k] <= cd[k - 1];
     end
 
     // the parts of C that do not depend on the sign
-    wire [47:0] c_pos = ms[4] ? pc1 : pc0;
-    wire [15:0] c_neg = ms[4] ? pn1 : pn0;
+    wire [47:0] c_pos = pc[ms[4]];
+    wire [15:0] c_neg = pn[ms[4]];
     wire [31:0] y;
     genvar g;
     generate
@@ -370,15 +325,15 @@ module npu_mq (
             reg signed [42:0] prod;
             reg signed [47:0] cr, sum;
             reg signed [20:0] u1, u2;
-            wire [3:0] sel_a = ms[6] ? sel1 : sel0;
-            wire [3:0] sel_b = ms[7] ? sel1 : sel0;
+            wire [3:0] sel_a = sel[ms[6]];
+            wire [3:0] sel_b = sel[ms[7]];
             always @(posedge clk) begin
-                sa <= $signed({{2{a_q[8*g + 7]}}, a_q[8*g +: 8]}) + (ms[0] ? oa1 : oa0);
-                sb <= $signed({{2{b_q[8*g + 7]}}, b_q[8*g +: 8]}) + (ms[0] ? ob1 : ob0);
+                sa <= $signed({{2{a_q[8*g + 7]}}, a_q[8*g +: 8]}) + oa[ms[0]];
+                sb <= $signed({{2{b_q[8*g + 7]}}, b_q[8*g +: 8]}) + ob[ms[0]];
                 p_m <= sa * sb;
                 p_r <= p_m;
                 p_b <= p_r[17:0];
-                mm <= $signed({1'b0, ms[3] ? pm1 : pm0});
+                mm <= $signed({1'b0, pm[ms[3]]});
                 prod <= mm * p_b;
                 cr <= $signed({c_pos[47:40], p_b[17] ? c_neg : c_pos[39:24], c_pos[23:0]});
                 sum <= prod + cr;
@@ -389,56 +344,129 @@ module npu_mq (
         end
     endgenerate
     always @(posedge clk) begin
-        mo_a <= ms[8] ? y : cd[8];
-        mo_b <= ms[8] ? cd[8] : y;
+        mo_a <= ms[8] == 2'd0 ? cd[8] : y;
+        mo_b <= ms[8] == 2'd0 ? y : cd[8];
     end
 
     // ---------------- Q ----------------
-    reg [10:0] qv;
+    // 64 * oa - sb[mean], in two halves so that one table write fills two entries
+    reg [15:0] sbl [0:127];
+    reg [15:0] sbh [0:127];
+    wire [7:0] mi = mean ^ 8'h80;
+    reg signed [15:0] off_r;
+    always @(posedge clk) begin
+        if (tab_we && tab_sel == 4'd11) begin
+            sbl[tab_idx[6:0]] <= tab_val[15:0];
+            sbh[tab_idx[6:0]] <= tab_val[31:16];
+        end
+        off_r <= mi[0] ? sbh[mi[7:1]] : sbl[mi[7:1]];
+    end
+
+    // Stages: 1 x, 2 d, 3 |d|, 4 table read, 5 its output register, 6 compare
+    // with the threshold, 7 result, 8 sums of four lanes, 9 their sum, 10 acc.
+    reg [8:0] qv;      // qv[k]: an item is in stage k + 2
+    reg [6:0] qv2;     // ... with its second word
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) qv <= 0;
-        else qv <= {qv[9:0], q_issue};
+        if (!rst_n) begin
+            qv <= 0;
+            qv2 <= 0;
+        end else begin
+            qv <= {qv[7:0], q_issue};
+            qv2 <= {qv2[5:0], q_issue && q_two};
+        end
     end
     assign q_busy = |qv;
-    reg [31:0] x_q;
-    always @(posedge clk) x_q <= q_x;
-    wire [31:0] qy;   // min(255, ...) - 128 per lane
+    reg [31:0] x_q0, x_q1;
+    always @(posedge clk) begin
+        x_q0 <= q_x0;
+        x_q1 <= q_x1;
+    end
+    wire [63:0] x_q = {x_q1, x_q0};
+    wire [63:0] qy;       // the result per lane, int8
+    // A table 12 write fills its two entries one after the other through port
+    // A. (With a write on each port, Vivado 2024.1 leaves out the write address
+    // muxes.) Table writes are at least two cycles apart.
+    wire we12 = tab_we && tab_sel == 4'd12;
+    reg we12_q, sq_we;
+    reg [8:0] sq_idx;
+    reg sq_odd;
+    reg [11:0] sq_val, sq_hi;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            we12_q <= 1'b0;
+            sq_we <= 1'b0;
+        end else begin
+            we12_q <= we12;
+            sq_we <= we12 || we12_q;
+        end
+    end
+    always @(posedge clk) begin
+        if (we12) begin
+            sq_idx <= tab_idx[8:0];
+            sq_hi <= tab_val[27:16];
+        end
+        sq_odd <= !we12;
+        sq_val <= we12 ? tab_val[11:0] : sq_hi;
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk) if (we12 && we12_q) $display("ERROR: npu_mq: table 12 writes in consecutive cycles");
+`endif
+    genvar h;
     generate
-        for (g = 0; g < 4; g = g + 1) begin : qlane
-            wire signed [9:0] xo = $signed({{2{x_q[8*g + 7]}}, x_q[8*g +: 8]}) + qoa;
-            reg signed [16:0] d;
-            reg [33:0] sq_m;
-            reg [29:0] sq;
-            reg signed [24:0] m25;
-            reg signed [17:0] lo, hi_a, hi;
-            reg signed [42:0] p_lo, p_hi;
-            reg signed [47:0] p1, p2;
-            reg [15:0] u;
-            reg [7:0] o;
-            wire signed [33:0] dd = d * d;
+        for (g = 0; g < 4; g = g + 1) begin : qpair
+            wire [13:0] adr [0:1];    // |d| of the pair's two lanes (below 2^14)
+            wire [11:0] tq [0:1];
+            (* ram_style = "block" *) reg [11:0] sqt [0:1023];
+            reg [11:0] ta, tb, ta2, tb2;
+            wire [9:0] addr_a = sq_we ? {sq_idx, sq_odd} : adr[0][13:4];
             always @(posedge clk) begin
-                d <= $signed({xo[9], xo, 6'd0}) - $signed({sb_r[15], sb_r});
-                sq_m <= dd;
-                sq <= sq_m[29:0];
-                m25 <= $signed({1'b0, qm});
-                lo <= $signed({1'b0, sq[16:0]});
-                hi_a <= $signed({5'd0, sq[29:17]});
-                hi <= hi_a;
-                p_lo <= m25 * lo;
-                p_hi <= m25 * hi;
-                p1 <= p_lo + $signed(qc);
-                p2 <= p_hi + (p1 >>> 17);
-                u <= p2[38:23] >> qsel;
-                o <= (u[15:8] != 0 ? 8'd255 : u[7:0]) ^ 8'h80;
+                if (sq_we) sqt[addr_a] <= sq_val;
+                ta <= sqt[addr_a];
+                ta2 <= ta;
             end
-            assign qy[8*g +: 8] = o;
+            always @(posedge clk) begin
+                tb <= sqt[adr[1][13:4]];
+                tb2 <= tb;
+            end
+            assign tq[0] = ta2;
+            assign tq[1] = tb2;
+            for (h = 0; h < 2; h = h + 1) begin : qlane
+                wire signed [16:0] x64 = $signed({{3{x_q[16*g + 8*h + 7]}}, x_q[16*g + 8*h +: 8], 6'd0});
+                reg signed [16:0] d;
+                reg [16:0] mag;
+                reg [3:0] low3, low4;
+                reg over3, over4, over5, inc;
+                reg [7:0] v0, o;
+                always @(posedge clk) begin
+                    d <= x64 + off_r;
+                    mag <= (d ^ {17{d[16]}}) + {16'd0, d[16]};
+                    low3 <= mag[3:0];
+                    over3 <= mag[16:14] != 3'd0;
+                    low4 <= low3;
+                    over4 <= over3;
+                    inc <= tq[h][3:0] != 4'd0 && low4 >= tq[h][3:0];
+                    v0 <= tq[h][11:4];
+                    over5 <= over4;
+                    o <= (over5 ? 8'd255 : v0 + {7'd0, inc}) ^ 8'h80;
+                end
+                assign adr[h] = mag[13:0];
+                assign qy[16*g + 8*h +: 8] = o;
+            end
         end
     endgenerate
-    reg signed [11:0] qs;
+    // the four lanes of one word
+    function signed [11:0] sum4(input [31:0] w);
+        sum4 = $signed({{4{w[7]}}, w[7:0]}) + $signed({{4{w[15]}}, w[15:8]}) +
+               $signed({{4{w[23]}}, w[23:16]}) + $signed({{4{w[31]}}, w[31:24]});
+    endfunction
+    // lane h of pair g is byte h + 2 g of qy: lanes 0 .. 3 are word 0
+    reg signed [11:0] qs0, qs1;
+    reg signed [12:0] qs;
     always @(posedge clk) begin
-        qs <= $signed({{4{qy[7]}}, qy[7:0]}) + $signed({{4{qy[15]}}, qy[15:8]}) +
-              $signed({{4{qy[23]}}, qy[23:16]}) + $signed({{4{qy[31]}}, qy[31:24]});
+        qs0 <= sum4(qy[31:0]);
+        qs1 <= qv2[6] ? sum4(qy[63:32]) : 12'sd0;
+        qs <= qs0 + qs1;
         if (q_clear) q_acc <= 0;
-        else if (qv[10]) q_acc <= q_acc + qs;
+        else if (qv[8]) q_acc <= q_acc + qs;
     end
 endmodule

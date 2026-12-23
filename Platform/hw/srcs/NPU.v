@@ -3,7 +3,8 @@
 //
 // The CPU issues CUSTOM-0 instructions with funct3 = 4. funct7[6:4] selects the
 // operation; funct7[0] picks one of the two W buffers and funct7[1] selects the
-// k-major W layout.
+// k-major W layout. With funct7[3], LOAD_X is a row-unit job instead: funct7[1:0]
+// = 0 ADD, 1 LayerNorm, 2 softmax, 3 ADD+LayerNorm, rs1 = A base, rs2 = B base.
 //
 //   0 CFG    rs1 = value, rs2[3:0] = register       (queued, waits until idle)
 //   1 LOAD_X rs1 = address, rs2 = {rows[23:16], row stride[15:0]}       (queued)
@@ -14,7 +15,7 @@
 //            number of set k-mask bits
 //
 // CFG register 15 controls k-skipping: bit 0 records the k-mask from the
-// following RUNs (column 16i + c of RUN i is set when any value differs from the
+// following RUNs (column COLS i + c of RUN i is set when any value differs from the
 // output zero point), bit 1 clears the mask, bit 2 makes X and row-major W loads
 // keep only the bytes whose bit is set (rows of bits[27:16] bytes are read) and
 // k-major W loads fetch only the rows whose bit is set (of bits[27:16] rows). A
@@ -23,30 +24,36 @@
 // (from the bitmap the last LOAD_X or ffx RUNs wrote; not for X rows a row job
 // forwarded). Bit 4 (ffx): RUNs read X from the small buffer (rows a row job
 // forwarded there) and write their results into the X buffer and that bitmap,
-// as X rows of K = 2048 (output column 16i + c of RUN i since the write), not
+// as X rows of K = 2048 (output column COLS i + c of RUN i since the write), not
 // to memory; the next RUNs, after another CFG 15 write, use them as X with
 // x_off = -(output zero point). See npu_core. Bit 5 (full): a k-major LOAD_W
 // that gathers (bit 2) stores each kept row at its own k, not packed, so W
 // loads with K = kfull can follow an ffx RUN without knowing the kept count.
-// It needs the merged bursts (stride 16, aligned address).
-// A k-major LOAD_W with W stride 16 (and a 16-byte-aligned address) fetches
+// It needs the merged bursts (stride COLS, word-aligned address).
+// A k-major LOAD_W with W stride COLS (and a word-aligned address) fetches
 // runs of rows in single bursts.
 //
-// CFG register 14 holds {small[20], fwd[19], slot[18:16], words[15:8], rows[7:0]}
-// for row-unit jobs. With fwd set, an EW, LN or ADD+LN job also writes each
+// CFG register 14 holds {small[20], fwd[19], mono[16], words[15:8], rows[7:0]}
+// for row-unit jobs (mono: softmax with non-decreasing pre tables, npu_row).
+// With fwd set, an ADD, LN or ADD+LN job also writes each
 // output row r into the X buffer as a GEMM X row of K = 4 * words (group
 // r / 16, lane r % 16), and marks X ready: the next RUN may use it without a
 // LOAD_X. Needs rows <= 128 and words <= 128. With small also set, the rows go
 // to the small X buffer (64 KB, 8 groups x 128 words) instead, for ffx RUNs.
-//   6 EW_CFG rs1 = value, rs2 = {slot[6:4], field[3:0]}
-//   7 EW     funct7[3] = 0: push four INT8 pairs rs1, rs2 into slot funct7[2:0]
-//            funct7[3] = 1: pop the oldest four INT8 results
+//   6 TABLE  rs1 = value, rs2 = {1, table[19:16], index[9:0]}: write a row-unit
+//            table (npu_row), at once; only while no row job is queued or running
+//
+// Any other operation returns 0 and does nothing.
 //
 // Queued commands return as soon as they enter the 16-entry queue, so the CPU
 // only stalls on WAIT or a full queue. The dispatcher starts the head command
 // when its unit is free: W loads alternate between two buffers, so the DMA
 // fills one buffer while the MAC array reads the other.
-module NPU (
+module NPU #(
+    // output columns of the MAC array: 16, 20 or 24 (gen.py reads it here;
+    // software has kNpuCols in npu_gemm.h)
+    parameter COLS = 24
+) (
     input clk,
     input rst_n,
 
@@ -122,7 +129,7 @@ module NPU (
     assign M_AXI_ARUSER  = 16'h0000;
 
     localparam OP_CFG = 3'd0, OP_LX = 3'd1, OP_LW = 3'd2, OP_RUN = 3'd3,
-               OP_WAIT = 3'd4, OP_STATUS = 3'd5, OP_EWCFG = 3'd6, OP_EW = 3'd7;
+               OP_WAIT = 3'd4, OP_STATUS = 3'd5, OP_TABLE = 3'd6;
 
     // ---------------- configuration ----------------
     reg [11:0] cfg_k;
@@ -136,7 +143,7 @@ module NPU (
     reg [31:0] cfg_row_o;          // row unit: output base
     reg [15:0] cfg_row_as, cfg_row_bs, cfg_row_os;
     reg [7:0] cfg_row_rows, cfg_row_words;
-    reg [2:0] cfg_row_slot;
+    reg cfg_row_mono;              // row unit: softmax with non-decreasing pre tables
     reg cfg_row_fwd;               // row unit: also write output rows into the X buffer
     reg cfg_row_sm;                // ... the small one
     reg sk_rec, sk_apply, sk_gs, sk_ffx, sk_full;
@@ -169,7 +176,7 @@ module NPU (
     wire [2:0] h_op = h_f7[6:4];
     wire h_buf = h_f7[0];
     wire h_km = h_f7[1];
-    wire h_row = h_op == OP_LX && h_f7[3];   // row-unit job; h_f7[1:0] = 0 EW, 1 LN, 2 softmax
+    wire h_row = h_op == OP_LX && h_f7[3];   // row-unit job; h_f7[1:0] = 0 ADD, 1 LN, 2 softmax, 3 ADD+LN
 
     // ---------------- units ----------------
     wire ld_busy, ld_err;
@@ -201,15 +208,15 @@ module NPU (
     wire [47:0] x_waddr = fx_we ? {4{fx_addr}} : ld_x_waddr;
     wire [31:0] x_wdata = fx_we ? fx_data : ld_x_wdata;
     wire w_sel;
-    wire [63:0] w_we;
+    wire [4*COLS-1:0] w_we;
     wire [35:0] w_waddr;
-    wire [511:0] w_wdata;
+    wire [32*COLS-1:0] w_wdata;
     wire bias_we, bias_sel, bias_clear, clear_sel;
-    wire [3:0] bias_idx;
+    wire [4:0] bias_idx;
     wire [31:0] bias_data;
     wire row_valid, row_ready;
     wire [31:0] row_addr;
-    wire [127:0] row_data;
+    wire [8*COLS-1:0] row_data;
     wire [4:0] row_vc;
     wire [3:0] gs_we, gs_wdata;
     wire [47:0] gs_waddr;
@@ -223,7 +230,7 @@ module NPU (
     reg [1:0] row_job;
     reg [31:0] row_a, row_b;
     wire rowu_push, rowu_pop;
-    wire [2:0] rowu_slot;
+    wire [1:0] rowu_set;
     wire [31:0] rowu_a, rowu_b;
     wire rowu_valid;
     wire [31:0] rowu_addr;
@@ -233,15 +240,16 @@ module NPU (
 
     wire core_row_valid, core_row_ready;
     wire [31:0] core_row_addr;
-    wire [127:0] core_row_data;
+    wire [8*COLS-1:0] core_row_data;
     wire [4:0] core_row_vc;
     assign row_valid = row_mode ? rowu_valid : core_row_valid;
     assign row_addr = row_mode ? rowu_addr : core_row_addr;
+    // the row unit's rows are 16 bytes, zero-extended here
     assign row_data = row_mode ? rowu_data : core_row_data;
     assign row_vc = row_mode ? rowu_vc : core_row_vc;
     assign core_row_ready = row_ready && !row_mode;
 
-    npu_loader loader (
+    npu_loader #(.COLS(COLS)) loader (
         .clk(clk), .rst_n(rst_n), .start(ld_start || rowu_ld_start),
         .mode(row_mode ? 2'd3 : ld_mode), .wbuf(ld_buf),
         .base(row_mode ? rowu_ld_base : ld_base), .rows(row_mode ? 12'd1 : ld_rows),
@@ -262,7 +270,7 @@ module NPU (
         .gs_we(gs_we), .gs_addr(gs_waddr), .gs_data(gs_wdata)
     );
 
-    npu_core core (
+    npu_core #(.COLS(COLS)) core (
         .clk(clk), .rst_n(rst_n), .start(core_start), .sbuf(core_buf),
         .out_base(core_out), .vcols(core_vc),
         .K(cfg_k), .k4(cfg_k4), .T(cfg_t), .out_stride(cfg_ostride),
@@ -286,7 +294,7 @@ module NPU (
         .count(km_count)
     );
 
-    npu_writer writer (
+    npu_writer #(.COLS(COLS)) writer (
         .clk(clk), .rst_n(rst_n), .row_valid(row_valid), .row_addr(row_addr),
         .row_data(row_data), .row_vc(row_vc), .row_ready(row_ready),
         .awaddr(M_AXI_AWADDR), .awlen(M_AXI_AWLEN), .awvalid(M_AXI_AWVALID),
@@ -301,11 +309,9 @@ module NPU (
     reg [6:0] r_f7;
     reg [31:0] r_rs1, r_rs2;
 
-    // ---------------- elementwise unit ----------------
-    reg ew_cfg_we, ew_push, ew_pop;
+    // ---------------- unit A of the row unit ----------------
     wire ew_can_push, ew_can_far, ew_has;
     wire [31:0] ew_result;
-    wire [11:0] ew_sum;
     reg tab_we;
     // The row unit's table write port, one cycle behind the command registers,
     // which are far from the tables (95 MHz). Tables are only read by row jobs
@@ -324,12 +330,10 @@ module NPU (
         tab_idx_q <= r_rs2[9:0];
         tab_val_q <= r_rs1;
     end
-    npu_ew ew (
-        .clk(clk), .rst_n(rst_n), .cfg_we(ew_cfg_we), .cfg_slot(r_rs2[6:4]),
-        .cfg_field(r_rs2[3:0]), .cfg_value(r_rs1),
-        .push(row_mode ? rowu_push : ew_push), .slot(row_mode ? rowu_slot : r_f7[2:0]),
-        .a4(row_mode ? rowu_a : r_rs1), .b4(row_mode ? rowu_b : r_rs2),
-        .can_push(ew_can_push), .can_push_far(ew_can_far), .pop(row_mode ? rowu_pop : ew_pop), .result(ew_result), .result_sum(ew_sum),
+    npu_ea ew (
+        .clk(clk), .rst_n(rst_n), .tab_we(tab_we_q), .tab_sel(tab_sel_q), .tab_idx(tab_idx_q), .tab_val(tab_val_q),
+        .push(rowu_push), .set(rowu_set), .a4(rowu_a), .b4(rowu_b),
+        .can_push(ew_can_push), .can_push_far(ew_can_far), .pop(rowu_pop), .result(ew_result),
         .has_result(ew_has)
     );
 
@@ -337,12 +341,12 @@ module NPU (
         .clk(clk), .rst_n(rst_n), .start(row_start), .job(row_job),
         .a_base(row_a), .a_stride(cfg_row_as), .b_base(row_b), .b_stride(cfg_row_bs),
         .o_base(cfg_row_o), .o_stride(cfg_row_os), .rows(cfg_row_rows), .words(cfg_row_words),
-        .slot_cfg(cfg_row_slot), .fwd(cfg_row_fwd), .busy(row_busy), .err_pulse(row_err),
+        .mono(cfg_row_mono), .fwd(cfg_row_fwd), .busy(row_busy), .err_pulse(row_err),
         .tab_we(tab_we_q), .tab_sel(tab_sel_q), .tab_idx(tab_idx_q), .tab_val(tab_val_q),
         .ld_start(rowu_ld_start), .ld_base(rowu_ld_base), .ld_len(rowu_ld_len), .ld_busy(ld_busy),
         .rb_we(rb_we), .rb_addr(rb_addr), .rb_data(rb_data),
-        .ew_push(rowu_push), .ew_slot(rowu_slot), .ew_a(rowu_a), .ew_b(rowu_b),
-        .ew_can_push(ew_can_push), .ew_can_far(ew_can_far), .ew_pop(rowu_pop), .ew_result(ew_result), .ew_sum(ew_sum), .ew_has(ew_has),
+        .ew_push(rowu_push), .ew_set(rowu_set), .ew_a(rowu_a), .ew_b(rowu_b),
+        .ew_can_push(ew_can_push), .ew_can_far(ew_can_far), .ew_pop(rowu_pop), .ew_result(ew_result), .ew_has(ew_has),
         .row_valid(rowu_valid), .row_addr(rowu_addr), .row_data(rowu_data), .row_vc(rowu_vc),
         .row_ready(row_ready),
         .fx_we(fx_we), .fx_lane(fx_lane), .fx_addr(fx_addr), .fx_data(fx_data)
@@ -384,9 +388,6 @@ module NPU (
             req <= 0;
             NPU_done <= 0;
             NPU_out <= 0;
-            ew_cfg_we <= 0;
-            ew_push <= 0;
-            ew_pop <= 0;
             q_wr <= 0;
             q_rd <= 0;
             q_count <= 0;
@@ -426,9 +427,6 @@ module NPU (
             sk_clear <= 0;
             sk_reset <= 0;
             NPU_done <= 0;
-            ew_cfg_we <= 0;
-            ew_push <= 0;
-            ew_pop <= 0;
             ld_start <= 0;
             core_start <= 0;
             err <= err | {row_err, wr_err, ld_err};
@@ -454,26 +452,6 @@ module NPU (
                         NPU_done <= 1;
                         req <= 0;
                     end
-                end else if (r_f7[6:4] == OP_EWCFG) begin
-                    if (r_rs2[31]) tab_we <= 1;
-                    else ew_cfg_we <= 1;
-                    NPU_out <= 0;
-                    NPU_done <= 1;
-                    req <= 0;
-                end else if (r_f7[6:4] == OP_EW && !r_f7[3]) begin
-                    if (ew_can_push && !ew_push) begin
-                        ew_push <= 1;
-                        NPU_out <= 0;
-                        NPU_done <= 1;
-                        req <= 0;
-                    end
-                end else if (r_f7[6:4] == OP_EW) begin
-                    if (ew_has && !ew_pop) begin
-                        ew_pop <= 1;
-                        NPU_out <= ew_result;
-                        NPU_done <= 1;
-                        req <= 0;
-                    end
                 end else if (r_f7[6:4] == OP_WAIT) begin
                     if (all_idle) begin
                         NPU_out <= {29'd0, err};
@@ -485,9 +463,14 @@ module NPU (
                     NPU_out <= {20'd0, km_count};
                     NPU_done <= 1;
                     req <= 0;
-                end else begin
+                end else if (r_f7[6:4] == OP_STATUS) begin
                     NPU_out <= {q_count, 8'd0, ld_busy, core_running, !core_idle, !wr_idle,
                                 wbusy, wready, x_ready, 2'd0, err};
+                    NPU_done <= 1;
+                    req <= 0;
+                end else begin
+                    if (r_f7[6:4] == OP_TABLE && r_rs2[31]) tab_we <= 1;
+                    NPU_out <= 0;
                     NPU_done <= 1;
                     req <= 0;
                 end
@@ -513,7 +496,10 @@ module NPU (
                         4'd11: cfg_row_o <= h_rs1;
                         4'd12: {cfg_row_bs, cfg_row_as} <= h_rs1;
                         4'd13: cfg_row_os <= h_rs1[15:0];
-                        4'd14: {cfg_row_sm, cfg_row_fwd, cfg_row_slot, cfg_row_words, cfg_row_rows} <= h_rs1[20:0];
+                        4'd14: begin
+                            {cfg_row_sm, cfg_row_fwd} <= h_rs1[20:19];
+                            {cfg_row_mono, cfg_row_words, cfg_row_rows} <= h_rs1[16:0];
+                        end
                         4'd15: begin
                             sk_rec <= h_rs1[0];
                             sk_clear <= h_rs1[1];
@@ -549,9 +535,9 @@ module NPU (
                         ld_mode <= h_km ? 2'd2 : 2'd1;
                         ld_buf <= h_buf;
                         ld_base <= h_rs1;
-                        ld_rows <= h_km ? (sk_apply ? cfg_kfull : cfg_k) : 12'd16;
+                        ld_rows <= h_km ? (sk_apply ? cfg_kfull : cfg_k) : COLS;
                         ld_stride <= cfg_wstride;
-                        ld_len <= h_km ? 12'd16 : (sk_apply ? cfg_kfull : cfg_k);
+                        ld_len <= h_km ? COLS : (sk_apply ? cfg_kfull : cfg_k);
                         ld_bias <= h_rs2;
                         ld_is_w <= 1;
                         ld_wbuf <= h_buf;

@@ -13,7 +13,6 @@ for oa, exp, os_, name in np.load("checks.npy", allow_pickle=True):
         ok = False
         for t, n in bad[:8]:
             print(f"   t={t} n={n} got={got[t,n]} exp={exp[t,n]}")
-print("PASS" if ok else "FAIL")
 orig = np.array([int(l.strip(), 16) for l in open("mem.hex") if l.strip()], dtype=np.uint32).view(np.uint8)
 mask = np.ones(len(orig), dtype=bool)
 for oa, exp, os_, name in np.load("checks.npy", allow_pickle=True):
@@ -22,14 +21,12 @@ for oa, exp, os_, name in np.load("checks.npy", allow_pickle=True):
         mask[oa + t * os_: oa + t * os_ + N] = False
 diff = np.argwhere((orig != mem[:len(orig)]) & mask)
 print(f"stray writes: {len(diff)}" + (f" first at {hex(diff[0][0])}" if len(diff) else ""))
-if len(diff):
-    print("FAIL")
+ok = ok and not len(diff)
 
-ew_exp = np.load("ew_expected.npy")
-ew_got = [int(l, 16) for l in open("ew_out.txt") if l.strip()]
-bad = [i for i in range(len(ew_exp)) if i >= len(ew_got) or ew_got[i] != int(ew_exp[i])]
-print(f"ew: {len(ew_exp)} quads, mismatches={len(bad)}")
+status_exp = np.load("status_expected.npy")
+status_got = [int(l, 16) for l in open("status_out.txt") if l.strip()]
+bad = [i for i in range(len(status_exp)) if i >= len(status_got) or status_got[i] != int(status_exp[i])]
+print(f"k-mask counts: {len(status_exp)}, mismatches={len(bad)}")
 for i in bad[:6]:
-    print(f"   #{i} slot={i%8} got={ew_got[i] if i < len(ew_got) else None:08x} exp={int(ew_exp[i]):08x}")
-if bad:
-    print("FAIL")
+    print(f"   #{i} got={status_got[i] if i < len(status_got) else None} exp={int(status_exp[i])}")
+print("PASS" if ok and not bad else "FAIL")

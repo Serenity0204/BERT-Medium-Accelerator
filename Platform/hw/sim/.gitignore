@@ -1,5 +1,5 @@
 *.hex
 *.vvp
 *.npy
-ew_out.txt
+status_out.txt
 netlist_work/

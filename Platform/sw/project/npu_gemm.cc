@@ -74,14 +74,15 @@ bool npu_gemm_supported(const NpuGemm& g)
 #endif
     if (!g.x || !g.w || !g.out || g.T < 1 || g.K < 1 || g.K > 2048 || g.N < 1) return false;
     if (g.x_stride < g.K || g.x_stride > 0xFFFF || g.out_stride > 0xFFFF) return false;
-    if (g.out_block ? g.out_stride < 16 || g.out_block < (g.T - 1) * g.out_stride + 16 : g.out_stride < g.N)
+    if (g.out_block ? g.out_stride < kNpuCols || g.out_block < (g.T - 1) * g.out_stride + kNpuCols
+                    : g.out_stride < g.N)
         return false;
     if (g.w_stride < 1 || g.w_stride > 0xFFFF) return false;
     if (g.x_offset < -256 || g.x_offset > 255 || g.w_offset < -256 || g.w_offset > 255) return false;
     if (g.shift < -31 || g.shift > 30 || g.multiplier < 0) return false;
     if (g.bias && (addr(g.bias) & 3)) return false;
     if (g.w_kmajor && ((addr(g.w) & 3) || (g.w_stride & 3))) return false;
-    if (g.w_block && (!g.w_kmajor || (addr(g.w) & 15) || g.w_stride != 16 || (g.w_block & 15))) return false;
+    if (g.w_block && (!g.w_kmajor || g.w_stride != kNpuCols || (g.w_block & 3))) return false;
     return true;
 }
 
@@ -111,10 +112,10 @@ void npu_cache_clean_range(const void* p, size_t bytes)
         cbo_clean(reinterpret_cast<const void*>(line));
 }
 
-void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
+void npu_gemm_issue(const NpuGemm& g, bool x_loaded, void (*between)())
 {
     const int chunk = chunk_tokens(g.K);
-    const int blocks = (g.N + 15) / 16;
+    const int blocks = (g.N + kNpuCols - 1) / kNpuCols;
     for (int t0 = 0; t0 < g.T; t0 += chunk)
     {
         const int tokens = g.T - t0 < chunk ? g.T - t0 : chunk;
@@ -136,20 +137,21 @@ void npu_gemm_issue(const NpuGemm& g, bool x_loaded)
         }
 
         const uint32_t out = addr(g.out + t0 * g.out_stride);
-        const int out_step = g.out_block ? g.out_block : 16;   // between 16-column blocks
+        const int out_step = g.out_block ? g.out_block : kNpuCols;   // between column blocks
         auto issue_load = [&](int j) {
             const uint32_t w = g.w_block    ? addr(g.w + j * g.w_block)
-                               : g.w_kmajor ? addr(g.w + 16 * j)
-                                            : addr(g.w + 16 * j * g.w_stride);
-            load_w(j, g.w_kmajor, w, g.bias ? addr(g.bias + 16 * j) : 0);
+                               : g.w_kmajor ? addr(g.w + kNpuCols * j)
+                                            : addr(g.w + kNpuCols * j * g.w_stride);
+            load_w(j, g.w_kmajor, w, g.bias ? addr(g.bias + kNpuCols * j) : 0);
         };
         issue_load(0);
         if (blocks > 1) issue_load(1);
         for (int j = 0; j < blocks; ++j)
         {
-            const int cols = g.N - 16 * j < 16 ? g.N - 16 * j : 16;
+            const int cols = g.N - kNpuCols * j < kNpuCols ? g.N - kNpuCols * j : kNpuCols;
             run(j, out + j * out_step, cols);
             if (j + 2 < blocks) issue_load(j + 2);
+            if (between) between();
         }
     }
 }
@@ -187,8 +189,8 @@ bool npu_gemm(const NpuGemm& g)
     npu_cache_clean();
     npu_gemm_issue(g);
     const bool ok = npu_wait();
-    const int last = (g.N - 1) / 16;   // last 16-column block
-    const size_t end = g.out_block ? static_cast<size_t>(last) * g.out_block + (g.N - 16 * last) : g.N;
+    const int last = (g.N - 1) / kNpuCols;   // last column block
+    const size_t end = g.out_block ? static_cast<size_t>(last) * g.out_block + (g.N - kNpuCols * last) : g.N;
     npu_cache_invalidate(g.out, static_cast<size_t>(g.T - 1) * g.out_stride + end);
     return ok;
 }
@@ -246,13 +248,13 @@ namespace
 {
     constexpr uint32_t kCfgRowOut = 11, kCfgRowStrides = 12, kCfgRowOutStride = 13, kCfgRowShape = 14;
     bool row_ok(const void* p, int stride) { return ((addr(p) | static_cast<uint32_t>(stride)) & 3) == 0 && stride <= 0xFFFF; }
-    void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words, int slot,
-                 bool fwd_x = false, bool x_small = false)
+    void row_cfg(int8_t* out, int a_stride, int b_stride, int out_stride, int rows, int words,
+                 bool fwd_x = false, bool x_small = false, bool mono = false)
     {
         cfg(kCfgRowOut, addr(out));
         cfg(kCfgRowStrides, (static_cast<uint32_t>(b_stride) << 16) | static_cast<uint32_t>(a_stride));
         cfg(kCfgRowOutStride, static_cast<uint32_t>(out_stride));
-        cfg(kCfgRowShape, (fwd_x && x_small ? 1u << 20 : 0u) | (fwd_x ? 1u << 19 : 0u) | (static_cast<uint32_t>(slot) << 16) |
+        cfg(kCfgRowShape, (fwd_x && x_small ? 1u << 20 : 0u) | (fwd_x ? 1u << 19 : 0u) | (mono ? 1u << 16 : 0u) |
                               (static_cast<uint32_t>(words) << 8) | static_cast<uint32_t>(rows));
     }
 
@@ -268,63 +270,46 @@ namespace
     bool forward_ok(int rows, int words) { return rows <= kMaxChunk && (rows + 15) / 16 * words <= kXWordsPerBank; }
 }
 
-bool npu_row_ew_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                      int out_stride, int rows, int words, int slot, bool fwd_x, bool x_small)
+bool npu_row_add_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
+                       int out_stride, int rows, int words, bool fwd_x, bool x_small)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
     fwd_x = fwd_x && forward_ok(rows, words);
-    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x, x_small);
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, fwd_x, x_small);
     npu_op<0x18>(addr(a), addr(b));
     if (fwd_x) g_x_resident = XResident{out, out_stride, 4 * words, rows, x_small};
     return true;
-}
-
-bool npu_row_ew(const int8_t* a, const int8_t* b, int8_t* out, int n, int slot)
-{
-    if (!npu_gemm_enabled() || (n & 3) || !row_ok(a, 0) || !row_ok(b, 0) || !row_ok(out, 0)) return false;
-    npu_cache_clean();
-    int done = 0;
-    while (n - done >= 512)
-    {
-        const int rows = (n - done) / 512 < 255 ? (n - done) / 512 : 255;
-        npu_row_ew_issue(a + done, 512, b + done, 512, out + done, 512, rows, 128, slot);
-        done += rows * 512;
-    }
-    if (done < n) npu_row_ew_issue(a + done, 512, b + done, 512, out + done, 512, 1, (n - done) / 4, slot);
-    const bool ok = npu_wait();
-    npu_cache_invalidate(out, n);
-    return ok;
 }
 
 bool npu_row_ln_issue(const int8_t* x, int x_stride, int8_t* out, int out_stride, int rows, int words)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(x, x_stride) || out_stride > 0xFFFF) return false;
-    row_cfg(out, x_stride, 0, out_stride, rows, words, 0);
+    row_cfg(out, x_stride, 0, out_stride, rows, words);
     npu_op<0x19>(addr(x), 0);
     return true;
 }
 
 bool npu_row_add_ln_issue(const int8_t* a, int a_stride, const int8_t* b, int b_stride, int8_t* out,
-                          int out_stride, int rows, int words, int slot, bool fwd_x, bool x_small)
+                          int out_stride, int rows, int words, bool fwd_x, bool x_small)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || words < 1 || words > 128) return false;
     if (!row_ok(a, a_stride) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
     fwd_x = fwd_x && forward_ok(rows, words);
-    row_cfg(out, a_stride, b_stride, out_stride, rows, words, slot, fwd_x, x_small);
+    row_cfg(out, a_stride, b_stride, out_stride, rows, words, fwd_x, x_small);
     npu_op<0x1B>(addr(a), addr(b));
     g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows, x_small} : XResident{};
     return true;
 }
 
 bool npu_row_add_ln_gather_issue(const int8_t* a, const int8_t* b, int b_stride, int8_t* out, int out_stride,
-                                 int rows, int words, int slot, bool fwd_x)
+                                 int rows, int words, bool fwd_x)
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 128 || words < 1 || words > 128) return false;
     if (!row_ok(a, 0) || !row_ok(b, b_stride) || out_stride > 0xFFFF) return false;
     fwd_x = fwd_x && forward_ok(rows, words);
-    row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, slot, fwd_x);
+    row_cfg(out, 0xFFFF, b_stride, out_stride, rows, words, fwd_x);
     npu_op<0x1B>(addr(a), addr(b));
     g_x_resident = fwd_x ? XResident{out, out_stride, 4 * words, rows, false} : XResident{};
     return true;
@@ -349,67 +334,7 @@ bool npu_row_smx_issue(const int8_t* in, int in_stride, int8_t* out, int out_str
 {
     if (!npu_gemm_enabled() || rows < 1 || rows > 255 || len < 1 || len > 128) return false;
     if (in_stride > 0xFFFF || out_stride > 0xFFFF) return false;
-    row_cfg(out, in_stride, 0, out_stride, rows, len, monotone ? 1 : 0);
+    row_cfg(out, in_stride, 0, out_stride, rows, len, false, false, monotone);
     npu_op<0x1A>(addr(in), 0);
     return true;
 }
-
-void ew_config(int slot, const EwParams& p)
-{
-    const bool addsub = p.mode != EwMode::Mul;
-    const int32_t values[14] = {
-        p.a_offset,
-        p.b_offset,
-        addsub ? p.left_shift : 0,
-        p.a_multiplier,
-        -p.a_shift,
-        p.b_multiplier,
-        -p.b_shift,
-        p.out_shift > 0 ? p.out_shift : 0,
-        p.out_multiplier,
-        p.out_shift < 0 ? -p.out_shift : 0,
-        p.out_offset,
-        p.act_min,
-        p.act_max,
-        static_cast<int32_t>(p.mode),
-    };
-    for (int f = 0; f < 14; ++f)
-        npu_op<0x60>(static_cast<uint32_t>(values[f]), (slot << 4) | f);
-}
-
-#ifdef TFLM_MODEL_ENABLED
-#include "tensorflow/lite/kernels/internal/types.h"
-
-EwParams ew_params_mul(const tflite::ArithmeticParams& p)
-{
-    EwParams e{};
-    e.mode = EwMode::Mul;
-    e.a_offset = p.input1_offset;
-    e.b_offset = p.input2_offset;
-    e.out_multiplier = p.output_multiplier;
-    e.out_shift = p.output_shift;
-    e.out_offset = p.output_offset;
-    e.act_min = p.quantized_activation_min;
-    e.act_max = p.quantized_activation_max;
-    return e;
-}
-
-EwParams ew_params_addsub(const tflite::ArithmeticParams& p, EwMode mode)
-{
-    EwParams e{};
-    e.mode = mode;
-    e.a_offset = p.input1_offset;
-    e.b_offset = p.input2_offset;
-    e.left_shift = p.left_shift;
-    e.a_multiplier = p.input1_multiplier;
-    e.a_shift = p.input1_shift;
-    e.b_multiplier = p.input2_multiplier;
-    e.b_shift = p.input2_shift;
-    e.out_multiplier = p.output_multiplier;
-    e.out_shift = p.output_shift;
-    e.out_offset = p.output_offset;
-    e.act_min = p.quantized_activation_min;
-    e.act_max = p.quantized_activation_max;
-    return e;
-}
-#endif

@@ -2,6 +2,7 @@
 
 #ifdef TFLM_MODEL_ENABLED
 #include <algorithm>
+#include <math.h>
 #include <cmath>
 #include <new>
 #ifdef NPU_HOST_EMU
@@ -46,12 +47,12 @@ namespace {
     }
     void PhaseReport()
     {
-        static const char* const names[16] = {"prep", "deg V", "deg PV+O", "add1", "smx tables", "QKV",
+        static const char* const names[16] = {"prep", "deg V", "deg PV+O", "add1", "", "QKV",
                                                "scores", "softmax", "ctx+O", "LN1", "FFN1", "FFN2",
-                                               "add2", "LN2", "", ""};
+                                               "add2", "LN2", "embed", "embed to L0"};
         ++g_phase_runs;
         printf("phase profile (cycles per inference, %d runs)\n", g_phase_runs);
-        for (int i = 0; i < 14; ++i)
+        for (int i = 0; i < 16; ++i)
             printf("  %-11s %10lu\n", names[i], static_cast<unsigned long>(g_phase[i] / g_phase_runs));
     }
 }
@@ -206,12 +207,14 @@ namespace
         return Clamp(static_cast<int32_t>(TfLiteRound(avg * scale + bias)) + out.zero_point);
     }
 
-    // Constants of the row unit's fast LayerNorm path (npu_mq, tables 10 and 11).
-    struct LnFast
+    // Constants of the row unit's fixed-function units (npu_ew.v) for one
+    // LayerNorm and, in an ADD+LN job, its residual ADD.
+    struct LnHw
     {
-        bool on;            // every constant is proven equal to the TFLite arithmetic
-        uint32_t reg[15];   // table 10, entries 0..14
-        uint32_t sb[128];   // table 11
+        bool on;               // every constant is proven equal to the TFLite arithmetic
+        uint32_t mul[27];      // table 10: units M, A and L
+        uint32_t offs[128];    // table 11: Q's offsets
+        uint32_t sqd[512];     // table 12: Q's squared differences
     };
 
     struct LayerNormData
@@ -221,10 +224,8 @@ namespace
         int32_t rsqrt_multiplier;
         int rsqrt_shift;
         int scratch;
-        EwParams ew[6];
-        int8_t* gamma_copy;   // word-aligned copies for the elementwise unit
+        int8_t* gamma_copy;   // word-aligned copies for the row unit's tables
         int8_t* beta_copy;
-        bool use_ew;
         // Row-unit tables (see npu_row.v): thresholds of the two Mean steps and
         // the inverse root per variance, indexed by int8 value + 128.
         int32_t* mean_thr;
@@ -232,40 +233,10 @@ namespace
         uint16_t* inv_lut;
         bool use_row;
         int8_t epsilon_value;   // epsilon the inverse table was built for
-        LnFast fast;
+        LnHw hw;
     };
 
-    // Elementwise-unit slots used by LayerNorm.
-    enum LayerNormSlot
-    {
-        kLnSquare,
-        kLnGain,
-        kLnMulMean,
-        kLnOffset,
-        kLnMulX,
-        kLnAdd,
-    };
-
-    // Sum of n INT8 values (n % 4 == 0, word-aligned), two 16-bit lanes at a time.
-    int32_t SumInt8(const int8_t* data, int n)
-    {
-        const uint32_t* words = reinterpret_cast<const uint32_t*>(data);
-        int32_t total = 0;
-        for (int start = 0; start < n / 4; start += 128)
-        {
-            const int end = std::min(n / 4, start + 128);
-            uint32_t lanes = 0;
-            for (int i = start; i < end; ++i)
-            {
-                const uint32_t v = words[i] ^ 0x80808080u;
-                lanes += (v & 0x00FF00FFu) + ((v >> 8) & 0x00FF00FFu);
-            }
-            total += static_cast<int32_t>((lanes & 0xFFFF) + (lanes >> 16)) - 128 * 4 * (end - start);
-        }
-        return total;
-    }
-
-    void BuildRowTables(TfLiteContext* ctx, LayerNormData& d, int8_t epsilon);
+    void BuildRowTables(TfLiteContext* ctx, LayerNormData& d, int8_t epsilon, const ArithmeticParams* res);
 
     TfLiteStatus LayerNormPrepare(TfLiteContext* ctx, TfLiteNode* node)
     {
@@ -303,14 +274,6 @@ namespace
         d.add = AddSubSquareParams(q[6], q[8], out);
         const double rsqrt_scale = 1.0 / static_cast<double>(sqrtf(q[3].scale) * q[4].scale);
         QuantizeMultiplier(rsqrt_scale, &d.rsqrt_multiplier, &d.rsqrt_shift);
-        d.ew[kLnSquare] = ew_params_addsub(d.square, EwMode::SquaredDiff);
-        d.ew[kLnGain] = ew_params_mul(d.gamma);
-        d.ew[kLnMulMean] = ew_params_mul(d.mul_mean);
-        d.ew[kLnOffset] = ew_params_addsub(d.subtract, EwMode::Sub);
-        d.ew[kLnMulX] = ew_params_mul(d.mul_x);
-        d.ew[kLnAdd] = ew_params_addsub(d.add, EwMode::Add);
-        d.use_ew = true;
-        for (const auto& e : d.ew) d.use_ew = d.use_ew && ew_supported(e);
         d.gamma_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
         d.beta_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
         TF_LITE_ENSURE(ctx, d.gamma_copy && d.beta_copy &&
@@ -319,7 +282,7 @@ namespace
         std::copy_n(GetTensorData<int8_t>(GetEvalInput(ctx, node, 3)), kWidth, d.gamma_copy);
         std::copy_n(GetTensorData<int8_t>(GetEvalInput(ctx, node, 4)), kWidth, d.beta_copy);
         const auto* epsilon_data = GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
-        d.use_row = d.use_ew && epsilon_data != nullptr;
+        d.use_row = epsilon_data != nullptr;
         if (d.use_row)
         {
             d.mean_thr = static_cast<int32_t*>(ctx->AllocatePersistentBuffer(ctx, 256 * sizeof(int32_t)));
@@ -327,9 +290,10 @@ namespace
             d.inv_lut = static_cast<uint16_t*>(ctx->AllocatePersistentBuffer(ctx, 256 * sizeof(uint16_t)));
             TF_LITE_ENSURE(ctx, d.mean_thr && d.var_thr && d.inv_lut);
             d.epsilon_value = *epsilon_data;
-            BuildRowTables(ctx, d, d.epsilon_value);
+            BuildRowTables(ctx, d, d.epsilon_value, nullptr);
+            d.use_row = d.hw.on;
         }
-        return ctx->RequestScratchBufferInArena(ctx, 5 * kWidth + 4, &d.scratch);
+        return ctx->RequestScratchBufferInArena(ctx, kWidth, &d.scratch);
     }
 
     bool RowInverse(TfLiteContext* ctx, const LayerNormData& d, int8_t variance, int8_t epsilon,
@@ -384,11 +348,11 @@ namespace
         }
     }
 
-    // The fast path replaces TFLite's two roundings by floor((z * m + C) / 2^s)
-    // with a 24-bit m. TFLite's function and the hardware's are both monotonic
-    // in z (the product for a MUL, |d| for the square), so they are equal on
-    // [lo, hi] when, for each output v, the hardware reaches v exactly where the
-    // reference first does. That bounds C; an empty interval means no proof.
+    // Software derives the hardware constants from the TFLite parameters and
+    // proves them: TFLite's function and the hardware's are both monotonic in
+    // their operands, so they are equal everywhere when, for each output v, the
+    // hardware reaches v exactly where the reference first does. For a form
+    // floor((z + C) / 2^s) that bounds C; an empty interval means no proof.
 
     // first[v - v_min] = smallest z in [lo, hi] with f(z) >= v, else hi + 1.
     template <typename F>
@@ -427,18 +391,26 @@ namespace
 
     constexpr int kMTries[] = {0, 1, -1, 2, -2, 3, -3};
 
-    // Unit M for one MUL slot: m, C (negative products use C - 2^24) and s - 27.
-    bool SolveMul(const EwParams& e, int32_t* first, uint32_t* m_out, int64_t* c_out, int* sel, int64_t* slack)
+    bool FullRange(const ArithmeticParams& p)
     {
-        const int ro = -e.out_shift;
-        if (e.mode != EwMode::Mul || ro < 3 || ro > 18 || e.out_multiplier < (1 << 30) || e.act_min != -128 ||
-            e.act_max != 127 || e.a_offset < -127 || e.a_offset > 128 || e.b_offset < -127 || e.b_offset > 128)
+        return p.quantized_activation_min == -128 && p.quantized_activation_max == 127;
+    }
+    bool OffsetOk(int32_t offset) { return offset >= -127 && offset <= 128; }
+
+    // Unit M for one MUL step: m, C (negative products use C - 2^24) and S - 27.
+    bool SolveMul(const ArithmeticParams& p, int32_t* first, uint32_t* m_out, int64_t* c_out, int* sel)
+    {
+        const int ro = -p.output_shift;
+        if (ro < 3 || ro > 18 || p.output_multiplier < (1 << 30) || !FullRange(p) || !OffsetOk(p.input1_offset) ||
+            !OffsetOk(p.input2_offset))
             return false;
-        const int32_t ends[4] = {(-128 + e.a_offset) * (-128 + e.b_offset), (-128 + e.a_offset) * (127 + e.b_offset),
-                                 (127 + e.a_offset) * (-128 + e.b_offset), (127 + e.a_offset) * (127 + e.b_offset)};
+        const int32_t a0 = -128 + p.input1_offset, a1 = 127 + p.input1_offset;
+        const int32_t b0 = -128 + p.input2_offset, b1 = 127 + p.input2_offset;
+        const int32_t ends[4] = {a0 * b0, a0 * b1, a1 * b0, a1 * b1};
         const int32_t lo = *std::min_element(ends, ends + 4), hi = *std::max_element(ends, ends + 4);
-        auto f = [&](int32_t p) {
-            return static_cast<int>(Clamp(MultiplyByQuantizedMultiplier(p, e.out_multiplier, e.out_shift) + e.out_offset));
+        auto f = [&](int32_t z) {
+            return static_cast<int>(
+                Clamp(MultiplyByQuantizedMultiplier(z, p.output_multiplier, p.output_shift) + p.output_offset));
         };
         FirstReaching(f, lo, hi, -127, 127, first);
         const int s = ro + 24;
@@ -446,9 +418,9 @@ namespace
         constexpr int64_t kNone = int64_t{1} << 62;
         for (int step : kMTries)
         {
-            const int64_t m = ((static_cast<int64_t>(e.out_multiplier) + 64) >> 7) + step;
+            const int64_t m = ((static_cast<int64_t>(p.output_multiplier) + 64) >> 7) + step;
             if (m >= (1 << 24)) continue;
-            auto g = [&](int32_t p) { return p * m + (p >= 0 ? kHalf : 0); };
+            auto g = [&](int32_t z) { return z * m + (z >= 0 ? kHalf : 0); };
             int64_t cl = -kNone, ch = kNone;
             if (!BoundC(g, lo, hi, -127, 127, first, s, &cl, &ch)) continue;
             const int64_t neg = cl == -kNone ? ch : ch == kNone ? cl : cl + (ch - cl) / 2;
@@ -458,130 +430,246 @@ namespace
             *m_out = static_cast<uint32_t>(m);
             *c_out = pos;
             *sel = s - 27;
-            *slack = ch - cl;
             return true;
         }
         return false;
     }
 
-    // The Q lanes for the squared-difference slot (sb[mean + 128] filled here).
-    bool SolveSquare(const EwParams& e, int32_t* first, LnFast& fast, int64_t* slack)
+    // Unit A or L for an ADD or SUB step: out = sat8((a * ma + b * mb + C) >>> 23)
+    // over all pairs of raw operands. res (unit L): ma = 2^23.
+    struct Linear
     {
-        const int ro = -e.out_shift;
-        if (e.mode != EwMode::SquaredDiff || e.left_shift != 7 || e.a_multiplier != (1 << 30) || e.a_shift != 0 ||
-            e.out_offset != -128 || e.act_min != -128 || e.act_max != 127 || ro < 16 || ro > 23 ||
-            e.out_multiplier < (1 << 30) || e.a_offset < -127 || e.a_offset > 128 || e.b_offset < -127 ||
-            e.b_offset > 128 || e.b_shift > 0)
+        int32_t ma, mb;
+        int64_t c;
+    };
+
+    bool SolveLinear(const ArithmeticParams& p, bool sub, bool res, Linear* out)
+    {
+        if (!FullRange(p) || p.input1_multiplier < 0 || p.input2_multiplier < 0 || p.output_multiplier < 0 ||
+            p.input1_shift > 0 || p.input2_shift > 0 || p.output_shift > 0 || p.input1_shift < -31 ||
+            p.input2_shift < -31 || p.output_shift < -31 || p.left_shift < 0 || p.left_shift > 21 ||
+            !OffsetOk(p.input1_offset) || !OffsetOk(p.input2_offset))
+            return false;
+        // x[i]: the first operand's scaled value at a = i - 128; y[j]: the second
+        // one's, at b = j - 128 for ADD and b = 127 - j (negated) for SUB, so
+        // both are non-decreasing and raw = x[i] + y[j].
+        static int32_t x[256], y[256], first[256];
+        for (int i = 0; i < 256; ++i)
+        {
+            x[i] = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                (i - 128 + p.input1_offset) * (1 << p.left_shift), p.input1_multiplier, p.input1_shift);
+            const int32_t v = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                (i - 128 + p.input2_offset) * (1 << p.left_shift), p.input2_multiplier, p.input2_shift);
+            y[sub ? 255 - i : i] = sub ? -v : v;
+        }
+        const int32_t lo = x[0] + y[0], hi = x[255] + y[255];
+        auto f = [&](int32_t raw) { return static_cast<int>(ScaleOutput(raw, p)); };
+        FirstReaching(f, lo, hi, -127, 127, first);
+        // the rounded real scale factors, times 2^23
+        const double scale = std::ldexp(static_cast<double>(p.output_multiplier),
+                                        p.left_shift + p.output_shift - 62 + 23);
+        const int64_t ma0 = llround(std::ldexp(static_cast<double>(p.input1_multiplier), p.input1_shift) * scale);
+        const int64_t mb0 = llround(std::ldexp(static_cast<double>(p.input2_multiplier), p.input2_shift) * scale) *
+                            (sub ? -1 : 1);
+        constexpr int64_t kNone = int64_t{1} << 62;
+        constexpr int64_t kLimit = int64_t{1} << 24;
+        for (int na = 0; na < (res ? 1 : 5); ++na)
+            for (int nb = 0; nb < 5; ++nb)
+            {
+                const int64_t ma = res ? int64_t{1} << 23 : ma0 + kMTries[na];
+                const int64_t mb = mb0 + kMTries[nb];
+                if (ma < 0 || ma >= kLimit || mb < -kLimit || mb >= kLimit || (sub ? mb > 0 : mb < 0)) continue;
+                int64_t cl = -kNone, ch = kNone;
+                // z at (i, j)
+                auto z = [&](int i, int j) { return (i - 128) * ma + (sub ? 127 - j : j - 128) * mb; };
+                for (int v = -127; v <= 127 && cl <= ch; ++v)
+                {
+                    const int32_t raw = first[v + 127];
+                    const int64_t at = static_cast<int64_t>(v) * (int64_t{1} << 23);
+                    // z grows with i and j, so per i only the first j with
+                    // x[i] + y[j] >= raw and the one before it bound C
+                    int j = 256;
+                    int64_t least = kNone, most = -kNone;
+                    for (int i = 0; i < 256; ++i)
+                    {
+                        while (j > 0 && x[i] + y[j - 1] >= raw) --j;
+                        if (j < 256) least = std::min(least, z(i, j));
+                        if (j > 0) most = std::max(most, z(i, j - 1));
+                    }
+                    if (least != kNone) cl = std::max(cl, at - least);
+                    if (most != -kNone) ch = std::min(ch, at - 1 - most);
+                }
+                if (cl > ch) continue;
+                const int64_t c = cl == -kNone ? ch : ch == kNone ? cl : cl + (ch - cl) / 2;
+                if (c < -(int64_t{1} << 39) || c >= (int64_t{1} << 39)) continue;
+                *out = {static_cast<int32_t>(ma), static_cast<int32_t>(mb), c};
+                return true;
+            }
+        return false;
+    }
+
+    // Unit Q: its offsets 64 * oa - sb[mean] and the table of the squared
+    // difference by |d| >> 4.
+    bool SolveSquare(const ArithmeticParams& p, LnHw& hw)
+    {
+        if (p.left_shift != 7 || p.input1_multiplier != (1 << 30) || p.input1_shift != 0 || p.output_offset != -128 ||
+            !FullRange(p) || p.output_multiplier < 0 || p.output_shift > 0 || p.output_shift < -31 ||
+            p.input2_shift > 0 || p.input2_shift < -31 || !OffsetOk(p.input1_offset) || !OffsetOk(p.input2_offset))
             return false;
         int32_t sb_min = INT32_MAX, sb_max = INT32_MIN;
         for (int i = 0; i < 256; ++i)
         {
-            const int32_t sb = MultiplyByQuantizedMultiplier((i - 128 + e.b_offset) * 128, e.b_multiplier, e.b_shift);
-            if (sb < -16320 || sb > 16320) return false;   // |d| < 2^15
+            const int32_t sb = MultiplyByQuantizedMultiplierSmallerThanOneExp(
+                (i - 128 + p.input2_offset) * 128, p.input2_multiplier, p.input2_shift);
+            const int32_t off = 64 * p.input1_offset - sb;
+            if (off < -32768 || off > 32767) return false;
             sb_min = std::min(sb_min, sb);
             sb_max = std::max(sb_max, sb);
-            const uint32_t half = static_cast<uint32_t>(sb) & 0xFFFF;
+            const uint32_t half = static_cast<uint32_t>(off) & 0xFFFF;
             if (i & 1)
-                fast.sb[i >> 1] |= half << 16;
+                hw.offs[i >> 1] |= half << 16;
             else
-                fast.sb[i >> 1] = half;
+                hw.offs[i >> 1] = half;
         }
-        const int32_t dmax = std::max((127 + e.a_offset) * 64 - sb_min, sb_max - (-128 + e.a_offset) * 64);
+        // f: the reference's result + 128 at a difference d; non-decreasing
         auto f = [&](int32_t d) {
-            return static_cast<int>(std::min<int32_t>(
-                255, MultiplyByQuantizedMultiplier(d * d, e.out_multiplier, e.out_shift)));
+            return std::min<int32_t>(
+                255, MultiplyByQuantizedMultiplierSmallerThanOneExp(d * d, p.output_multiplier, p.output_shift));
         };
-        FirstReaching(f, 0, dmax, 1, 255, first);
-        const int s = ro + 24;
-        for (int step : kMTries)
+        constexpr int32_t kLimit = 1 << 14;   // the table's range: beyond it the unit gives 255
+        const int32_t dmax = std::max((127 + p.input1_offset) * 64 - sb_min, sb_max - (-128 + p.input1_offset) * 64);
+        if (dmax >= kLimit && f(kLimit) != 255) return false;
+        for (int i = 0; i < kLimit / 16; ++i)
         {
-            const int64_t m = ((static_cast<int64_t>(e.out_multiplier) + 64) >> 7) + step;
-            if (m >= (1 << 24)) continue;
-            auto g = [&](int32_t d) { return static_cast<int64_t>(d) * d * m; };
-            int64_t cl = 0, ch = (int64_t{1} << 47) - 1;
-            if (!BoundC(g, 0, dmax, 1, 255, first, s, &cl, &ch)) continue;
-            const int64_t c = cl + (ch - cl) / 2;
-            fast.reg[11] = static_cast<uint32_t>(m);
-            fast.reg[12] = static_cast<uint32_t>(c);
-            fast.reg[13] = static_cast<uint32_t>(c >> 32);
-            fast.reg[14] = (static_cast<uint32_t>(s - 40) << 16) | (static_cast<uint32_t>(e.a_offset) & 0x3FF);
-            *slack = ch - cl;
-            return true;
+            const int32_t v0 = f(16 * i), last = f(16 * i + 15);
+            if (last > v0 + 1) return false;   // two thresholds in one interval
+            int32_t t = 0;
+            if (last > v0)
+            {
+                int32_t a = 1, b = 15;
+                while (a < b)
+                {
+                    const int32_t mid = (a + b) / 2;
+                    if (f(16 * i + mid) > v0)
+                        b = mid;
+                    else
+                        a = mid + 1;
+                }
+                t = a;
+            }
+            const uint32_t entry = static_cast<uint32_t>(v0 << 4 | t);
+            if (i & 1)
+                hw.sqd[i >> 1] |= entry << 16;
+            else
+                hw.sqd[i >> 1] = entry;
         }
-        return false;
+        return true;
     }
 
-    // Table 10 and 11 contents of one LayerNorm; on = false leaves it on the
-    // plain pass sequence.
-    void BuildLnFast(LayerNormData& d)
+    // The hardware constants of one LayerNorm, and of the residual ADD res in
+    // front of it if any; on = false leaves the LayerNorm to the CPU.
+    void BuildLnHw(LayerNormData& d, const ArithmeticParams* res)
     {
         static int32_t first[256];
-        LnFast& fast = d.fast;
-        fast.on = false;
+        LnHw& hw = d.hw;
+        hw.on = false;
 #ifdef NPU_HOST_EMU
-        if (getenv("NPU_LN_NO_FAST")) return;
+        if (getenv("NPU_LN_NO_HW")) return;
 #endif
-        uint32_t m[2];
-        int64_t c[2], slack[3];
-        int sel[2];
-        const EwParams* mul[2] = {&d.ew[kLnMulMean], &d.ew[kLnMulX]};
-        bool ok = SolveSquare(d.ew[kLnSquare], first, fast, &slack[2]);
-        for (int k = 0; k < 2 && ok; ++k) ok = SolveMul(*mul[k], first, &m[k], &c[k], &sel[k], &slack[k]);
+        // M's sets: mean * gain, x * gain, inv * gamma
+        const ArithmeticParams* mul[3] = {&d.mul_mean, &d.mul_x, &d.gamma};
+        uint32_t m[3];
+        int64_t c[3];
+        int sel[3];
+        Linear a[2], l{};
+        bool ok = SolveSquare(d.square, hw);
+        for (int k = 0; k < 3 && ok; ++k) ok = SolveMul(*mul[k], first, &m[k], &c[k], &sel[k]);
+        ok = ok && SolveLinear(d.subtract, true, false, &a[0]) && SolveLinear(d.add, false, false, &a[1]) &&
+             (!res || SolveLinear(*res, false, true, &l));
         if (ok)
         {
+            uint32_t* t = hw.mul;
+            t[15] = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                t[k] = m[k];
+                t[3 + 2 * k] = static_cast<uint32_t>(c[k]);
+                t[4 + 2 * k] = static_cast<uint32_t>(c[k] >> 32);
+                t[9 + k] = static_cast<uint32_t>((c[k] - (int64_t{1} << 24)) >> 24) & 0xFFFF;
+                t[12 + k] = ((static_cast<uint32_t>(mul[k]->input2_offset) & 0x3FF) << 16) |
+                            (static_cast<uint32_t>(mul[k]->input1_offset) & 0x3FF);
+                t[15] |= static_cast<uint32_t>(sel[k]) << (4 * k);
+            }
             for (int k = 0; k < 2; ++k)
             {
-                fast.reg[k] = m[k];
-                fast.reg[2 + 2 * k] = static_cast<uint32_t>(c[k]);
-                fast.reg[3 + 2 * k] = static_cast<uint32_t>(c[k] >> 32);
-                fast.reg[6 + k] = static_cast<uint32_t>((c[k] - (int64_t{1} << 24)) >> 24) & 0xFFFF;
-                fast.reg[8 + k] = ((static_cast<uint32_t>(mul[k]->b_offset) & 0x3FF) << 16) |
-                                  (static_cast<uint32_t>(mul[k]->a_offset) & 0x3FF);
+                t[16 + 4 * k] = static_cast<uint32_t>(a[k].ma);
+                t[17 + 4 * k] = static_cast<uint32_t>(a[k].mb);
+                t[18 + 4 * k] = static_cast<uint32_t>(a[k].c);
+                t[19 + 4 * k] = static_cast<uint32_t>(a[k].c >> 32);
             }
-            fast.reg[10] = static_cast<uint32_t>(sel[0] | (sel[1] << 4));
+            t[24] = static_cast<uint32_t>(l.mb);
+            t[25] = static_cast<uint32_t>(l.c);
+            t[26] = static_cast<uint32_t>(l.c >> 32);
         }
-        fast.on = ok;
+        hw.on = ok;
 #ifdef NPU_HOST_EMU
-        if (getenv("NPU_EMU_VERBOSE"))
-        {
-            if (ok)
-                fprintf(stderr, "ln fast: on, C interval widths %lld %lld %lld\n", static_cast<long long>(slack[0]),
-                        static_cast<long long>(slack[1]), static_cast<long long>(slack[2]));
-            else
-                fprintf(stderr, "ln fast: off\n");
-        }
+        if (getenv("NPU_EMU_VERBOSE")) fprintf(stderr, "ln hardware constants: %s\n", ok ? "proven" : "not proven");
 #endif
     }
 
-    // Row-unit tables and EW slots 0..5 for one LayerNorm. The NPU must be idle
-    // (table writes are not queued).
-    void LoadLn(const LayerNormData& d)
+    // Row-unit tables of one LayerNorm (hw.on), in kLnParts equal parts. The
+    // NPU's row unit must be idle (table writes are not queued).
+    constexpr int kLnParts = 16;
+    void LoadLnPart(const LayerNormData& d, int part)
     {
-        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
-        for (int i = 0; i < 256; ++i)
+        if (!d.hw.on) return;
+        const auto* gamma = reinterpret_cast<const uint32_t*>(d.gamma_copy);
+        const auto* beta = reinterpret_cast<const uint32_t*>(d.beta_copy);
+        for (int i = part * 16; i < (part + 1) * 16; ++i)
         {
             npu_row_table(kRowMeanThr, i, static_cast<uint32_t>(d.mean_thr[i]) & 0x3FFFF);
             npu_row_table(kRowVarThr, i, static_cast<uint32_t>(d.var_thr[i]) & 0x3FFFF);
             npu_row_table(kRowInv, i, d.inv_lut[i]);
         }
-        const auto* gamma = reinterpret_cast<const uint32_t*>(d.gamma_copy);
-        const auto* beta = reinterpret_cast<const uint32_t*>(d.beta_copy);
-        for (int i = 0; i < kWidth / 4; ++i)
+        static_assert(kWidth / 4 == 8 * kLnParts, "gamma and beta words");
+        for (int i = part * 8; i < (part + 1) * 8; ++i)
         {
             npu_row_table(kRowGamma, i, gamma[i]);
             npu_row_table(kRowBeta, i, beta[i]);
+            npu_row_table(kRowLnOffs, i, d.hw.offs[i]);
         }
-        if (d.fast.on)
-        {
-            for (int i = 0; i < 128; ++i) npu_row_table(kRowLnSb, i, d.fast.sb[i]);
-            for (int i = 0; i < 15; ++i) npu_row_table(kRowLnFast, i, d.fast.reg[i]);
-        }
-        npu_row_table(kRowLnFast, 15, d.fast.on ? 1 : 0);
+        for (int i = part * 32; i < (part + 1) * 32; ++i) npu_row_table(kRowLnSqd, i, d.hw.sqd[i]);
+        if (part == 0)
+            for (int i = 0; i < 27; ++i) npu_row_table(kRowLnConst, i, d.hw.mul[i]);
     }
 
-    void BuildRowTables(TfLiteContext* ctx, LayerNormData& d, int8_t epsilon)
+    void LoadLn(const LayerNormData& d)
     {
-        BuildLnFast(d);
+        for (int part = 0; part < kLnParts; ++part) LoadLnPart(d, part);
+    }
+
+    // The same, one part after each column block of a GEMM being issued: the
+    // table data come from DDR, which the NPU keeps busy, so writing them all
+    // takes longer than the commands the queue holds.
+    const LayerNormData* g_ln_loading;
+    int g_ln_part;
+    void LoadLnBegin(const LayerNormData& d)
+    {
+        g_ln_loading = &d;
+        g_ln_part = 0;
+    }
+    void LoadLnStep()
+    {
+        if (g_ln_part < kLnParts) LoadLnPart(*g_ln_loading, g_ln_part++);
+    }
+    void LoadLnEnd()
+    {
+        while (g_ln_part < kLnParts) LoadLnStep();
+    }
+
+    void BuildRowTables(TfLiteContext* ctx, LayerNormData& d, int8_t epsilon, const ArithmeticParams* res)
+    {
+        BuildLnHw(d, res);
         MeanThresholds(d.x, d.mean, d.mean_thr);
         MeanThresholds(d.squared, d.variance, d.var_thr);
         for (int v = -128; v < 128; ++v)
@@ -606,50 +694,6 @@ namespace
         return flags == 0;
     }
 
-    // LayerNorm with the per-element quantized steps on the elementwise unit.
-    TfLiteStatus LayerNormEvalNpu(TfLiteContext* ctx, TfLiteNode* node)
-    {
-        const auto& d = *static_cast<const LayerNormData*>(node->user_data);
-        const auto* input = GetTensorData<int8_t>(GetEvalInput(ctx, node, 0));
-        const int8_t epsilon = *GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
-        auto* output = GetTensorData<int8_t>(GetEvalOutput(ctx, node, 0));
-        const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->GetScratchBuffer(ctx, d.scratch));
-        auto* squares = reinterpret_cast<int8_t*>((base + 3) & ~uintptr_t{3});
-        int8_t* gain = squares + kWidth;
-        int8_t* mul_mean = gain + kWidth;
-        int8_t* offset = mul_mean + kWidth;
-        int8_t* mul_x = offset + kWidth;
-        TF_LITE_ENSURE(ctx, ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 3) == 0);
-        for (int i = 0; i < 6; ++i) ew_config(i, d.ew[i]);
-
-        int gain_key = 1000, offset_key = -1;
-        for (int row = 0; row < kTokens; ++row, input += kWidth, output += kWidth)
-        {
-            const int8_t mean = Mean(SumInt8(input, kWidth), d.x, d.mean);
-            ew_run_scalar_b<kLnSquare>(input, mean, squares, kWidth);
-            const int8_t variance = Mean(SumInt8(squares, kWidth), d.squared, d.variance);
-            int8_t inverse;
-            TF_LITE_ENSURE(ctx, RowInverse(ctx, d, variance, epsilon, &inverse));
-            // gain depends on the row only through inverse, offset through (inverse, mean).
-            if (inverse != gain_key)
-            {
-                ew_run_scalar_a<kLnGain>(inverse, d.gamma_copy, gain, kWidth);
-                gain_key = inverse;
-                offset_key = -1;
-            }
-            const int key = (static_cast<uint8_t>(inverse) << 8) | static_cast<uint8_t>(mean);
-            if (key != offset_key)
-            {
-                ew_run_scalar_a<kLnMulMean>(mean, gain, mul_mean, kWidth);
-                ew_run<kLnOffset>(d.beta_copy, mul_mean, offset, kWidth);
-                offset_key = key;
-            }
-            ew_run<kLnMulX>(input, gain, mul_x, kWidth);
-            ew_run<kLnAdd>(mul_x, offset, output, kWidth);
-        }
-        return kTfLiteOk;
-    }
-
     TfLiteStatus LayerNormEval(TfLiteContext* ctx, TfLiteNode* node)
     {
         const auto& d = *static_cast<const LayerNormData*>(node->user_data);
@@ -657,7 +701,6 @@ namespace
             LayerNormEvalRow(d, GetTensorData<int8_t>(GetEvalInput(ctx, node, 0)),
                              GetTensorData<int8_t>(GetEvalOutput(ctx, node, 0))))
             return kTfLiteOk;
-        if (d.use_ew) return LayerNormEvalNpu(ctx, node);
         const auto* input = GetTensorData<int8_t>(GetEvalInput(ctx, node, 0));
         const int8_t epsilon = *GetTensorData<int8_t>(GetEvalInput(ctx, node, 2));
         const auto* gamma = GetTensorData<int8_t>(GetEvalInput(ctx, node, 3));
@@ -1090,14 +1133,13 @@ namespace
         FullyConnectedParams fc[6];   // q k v o f1 f2
         FullyConnectedParams bmm1, bmm2;
         ArithmeticParams add1, add2;
-        EwParams ew_add1, ew_add2;
         AttentionData attn;
         LayerNormData ln1, ln2;
         int8_t scale_const, eps_const;
         bool degenerate, cls_only;
         bool ffn_skip;   // FFN1's output zero point cancels FFN2's input offset
         bool f2_kmajor;  // FFN2's weights are stored [K][N]: the NPU fetches only the kept k
-        const int8_t* w2b;   // FFN2's weights per 16-column block [N/16][K][16], or null
+        const int8_t* w2b;   // FFN2's weights per block of kNpuCols columns, or null
         int index;
         // Pre-softmax value per (mask value, score), both + 128, and its range per mask value.
         int8_t* pre;
@@ -1106,11 +1148,15 @@ namespace
     };
     LayerData* g_layers[kMaxLayers];
 
-    // FFN2 weights re-laid out at prepare time from [K][N] to [N/16][K][16]:
-    // one block's kept rows are then runs of contiguous 16-byte rows, which
-    // the NPU fetches in single bursts. Filled once per source tensor.
+    // Blocks of kNpuCols columns that n columns take.
+    constexpr int ColBlocks(int n) { return (n + kNpuCols - 1) / kNpuCols; }
+
+    // FFN2 weights re-laid out at prepare time from [K][N] to
+    // [ColBlocks(N)][K][kNpuCols] (the last block's rows padded with zeros):
+    // one block's kept rows are then runs of contiguous rows, which the NPU
+    // fetches in single bursts. Filled once per source tensor.
     constexpr int kBlockedLayers = 8;
-    alignas(4096) int8_t g_w2_blocked[kBlockedLayers][kFfn * kWidth];
+    alignas(4096) int8_t g_w2_blocked[kBlockedLayers][ColBlocks(kWidth) * kFfn * kNpuCols];
     const int8_t* g_w2_source[kBlockedLayers];
 
     const int8_t* BlockedW2(const int8_t* w)
@@ -1121,9 +1167,16 @@ namespace
         int8_t* dst = g_w2_blocked[slot];
         if (g_w2_source[slot] != w)
         {
-            for (int j = 0; j < kWidth / 16; ++j)
+            for (int j = 0; j < ColBlocks(kWidth); ++j)
+            {
+                const int cols = std::min(kNpuCols, kWidth - kNpuCols * j);
                 for (int k = 0; k < kFfn; ++k)
-                    memcpy(dst + (j * kFfn + k) * 16, w + k * kWidth + 16 * j, 16);
+                {
+                    int8_t* row = dst + (j * kFfn + k) * kNpuCols;
+                    memcpy(row, w + k * kWidth + kNpuCols * j, cols);
+                    memset(row + cols, 0, kNpuCols - cols);
+                }
+            }
             g_w2_source[slot] = w;
             npu_cache_clean();
         }
@@ -1135,7 +1188,6 @@ namespace
     struct EmbedData
     {
         ArithmeticParams add;
-        EwParams ew_add;
         LayerNormData ln;
     };
 
@@ -1246,7 +1298,8 @@ namespace
 
     // LayerNorm over one row-unit job. x: {index, is_output} of the input tensor.
     TfLiteStatus PrepareLn(TfLiteContext* ctx, TfLiteNode* node, int x, bool x_out, int first_param, int out,
-                           const flexbuffers::Map& options, const char* key, LayerNormData& d)
+                           const flexbuffers::Map& options, const char* key, const ArithmeticParams& res,
+                           LayerNormData& d)
     {
         Quant q[9], epsilon, gamma, beta, o;
         TF_LITE_ENSURE(ctx, ReadQuantKey(options, key, q, 9));
@@ -1279,15 +1332,6 @@ namespace
         d.add = AddSubSquareParams(q[6], q[8], o);
         const double rsqrt_scale = 1.0 / static_cast<double>(sqrtf(q[3].scale) * q[4].scale);
         QuantizeMultiplier(rsqrt_scale, &d.rsqrt_multiplier, &d.rsqrt_shift);
-        d.ew[kLnSquare] = ew_params_addsub(d.square, EwMode::SquaredDiff);
-        d.ew[kLnGain] = ew_params_mul(d.gamma);
-        d.ew[kLnMulMean] = ew_params_mul(d.mul_mean);
-        d.ew[kLnOffset] = ew_params_addsub(d.subtract, EwMode::Sub);
-        d.ew[kLnMulX] = ew_params_mul(d.mul_x);
-        d.ew[kLnAdd] = ew_params_addsub(d.add, EwMode::Add);
-        d.use_ew = true;
-        for (const auto& e : d.ew) d.use_ew = d.use_ew && ew_supported(e);
-        TF_LITE_ENSURE(ctx, d.use_ew);
         d.gamma_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
         d.beta_copy = static_cast<int8_t*>(ctx->AllocatePersistentBuffer(ctx, kWidth));
         d.mean_thr = static_cast<int32_t*>(ctx->AllocatePersistentBuffer(ctx, 256 * sizeof(int32_t)));
@@ -1301,8 +1345,8 @@ namespace
         const auto* eps = GetTensorData<int8_t>(GetEvalInput(ctx, node, first_param + 1));
         TF_LITE_ENSURE(ctx, eps != nullptr);   // constant epsilon: the inverse table is built for it
         d.epsilon_value = *eps;
-        d.use_row = true;
-        BuildRowTables(ctx, d, d.epsilon_value);
+        BuildRowTables(ctx, d, d.epsilon_value, &res);
+        d.use_row = d.hw.on;
         return kTfLiteOk;
     }
 
@@ -1332,43 +1376,47 @@ namespace
         return true;
     }
 
-    // LayerNorm of ADD(a[r], b[r]) on the row unit (EW slot `slot` holds the ADD),
-    // without writing the sum. Row r of a is a_rows[r] when a_rows is given,
-    // else a + r * a_stride; b and out rows are kWidth apart. When the row unit
-    // reports an inverse-root entry it cannot use, the CPU computes the ADD into
-    // `sum` and the LayerNorm from it.
-    TfLiteStatus RunAddLn(TfLiteContext* ctx, const LayerNormData& d, const ArithmeticParams& add, int slot,
+    // LayerNorm of ADD(a[r], b[r]) on the row unit, without writing the sum (the
+    // ADD's constants are d's). Row r of a is a_rows[r] when a_rows is given,
+    // else a + r * a_stride; b and out rows are kWidth apart. When the hardware
+    // constants are not proven, or the row unit reports an inverse-root entry it
+    // cannot use, the CPU computes the ADD into `sum` and the LayerNorm from it.
+    TfLiteStatus RunAddLn(TfLiteContext* ctx, const LayerNormData& d, const ArithmeticParams& add,
                           const int8_t* const* a_rows, const int8_t* a, int a_stride, const int8_t* b,
                           int8_t* sum, int8_t* output, int rows, bool tables_loaded = false,
                           bool x_small = false)
     {
-        if (!tables_loaded) LoadLn(d);
-        // The output rows also go to the NPU's X buffer: the next GEMM on them
-        // skips its X load (npu_x_resident). With x_small they go to the small
-        // buffer, for an ffx GEMM (not with gathered A rows).
-        if (a_rows)
+        uint32_t flags = kNpuErrLnInverse;
+        if (d.use_row)
         {
-            // gathered A rows: offsets from the lowest row address
-            const int8_t* base = a_rows[0];
-            for (int r = 1; r < rows; ++r) base = std::min(base, a_rows[r]);
-            TF_LITE_ENSURE(ctx, rows <= 128);
-            for (int r = 0; r < rows; ++r)
+            if (!tables_loaded) LoadLn(d);
+            // The output rows also go to the NPU's X buffer: the next GEMM on them
+            // skips its X load (npu_x_resident). With x_small they go to the small
+            // buffer, for an ffx GEMM (not with gathered A rows).
+            if (a_rows)
             {
-                const uint32_t off = static_cast<uint32_t>(a_rows[r] - base);
-                TF_LITE_ENSURE(ctx, off < (1u << 24) && (off & 3) == 0);
-                npu_row_table(kRowAOffset, r, off);
+                // gathered A rows: offsets from the lowest row address
+                const int8_t* base = a_rows[0];
+                for (int r = 1; r < rows; ++r) base = std::min(base, a_rows[r]);
+                TF_LITE_ENSURE(ctx, rows <= 128);
+                for (int r = 0; r < rows; ++r)
+                {
+                    const uint32_t off = static_cast<uint32_t>(a_rows[r] - base);
+                    TF_LITE_ENSURE(ctx, off < (1u << 24) && (off & 3) == 0);
+                    npu_row_table(kRowAOffset, r, off);
+                }
+                TF_LITE_ENSURE(ctx, npu_row_add_ln_gather_issue(base, b, kWidth, output, kWidth, rows, kWidth / 4, true));
             }
-            TF_LITE_ENSURE(ctx, npu_row_add_ln_gather_issue(base, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true));
+            else
+            {
+                TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, true, x_small));
+            }
+            flags = npu_wait_flags();
         }
-        else
-        {
-            TF_LITE_ENSURE(ctx, npu_row_add_ln_issue(a, a_stride, b, kWidth, output, kWidth, rows, kWidth / 4, slot, true, x_small));
-        }
-        const uint32_t flags = npu_wait_flags();
         TF_LITE_ENSURE(ctx, (flags & ~kNpuErrLnInverse) == 0);
         if (flags & kNpuErrLnInverse)
         {
-            npu_x_forget();   // the forwarded rows are wrong; the CPU redoes them
+            npu_x_forget();   // the X buffer holds no rows of output; the CPU computes them
             npu_cache_invalidate(b, static_cast<size_t>(rows) * kWidth);
             for (int r = 0; r < rows; ++r)
             {
@@ -1517,14 +1565,26 @@ namespace
         return g;
     }
 
-    bool Issue(const NpuGemm& g, bool x_loaded = false)
+    bool Issue(const NpuGemm& g, bool x_loaded = false, void (*between)() = nullptr)
     {
         if (!npu_gemm_supported(g)) return false;
-        npu_gemm_issue(g, x_loaded);
+        npu_gemm_issue(g, x_loaded, between);
         return true;
     }
 
     alignas(32) int8_t g_prob_row[128];   // degenerate attention: the one softmax row (CPU-written)
+
+    // V of the layer being run, per block of kNpuCols columns, [blocks][rows]
+    // [kNpuCols]: one GEMM over all columns (degenerate attention), or one per
+    // head, so that each head's columns start at a block. The rounding up to
+    // whole blocks does not fit the V tensor, so all layers share this buffer.
+    // Only the NPU reads and writes it; the CPU never touches it after startup
+    // (the first layer's full write-back cleans what zeroing .bss left).
+    constexpr int kHeadWidth = kWidth / kHeads;
+    constexpr int kHeadBlocks = ColBlocks(kHeadWidth);
+    constexpr int kVBlocks = ColBlocks(kWidth) > kHeads * kHeadBlocks ? ColBlocks(kWidth)
+                                                                    : kHeads * kHeadBlocks;
+    alignas(32) int8_t g_v_blocked[(kVBlocks * kTokens * kNpuCols + 31) / 32 * 32];
 
     TfLiteStatus LayerPrepare(TfLiteContext* ctx, TfLiteNode* node)
     {
@@ -1551,12 +1611,9 @@ namespace
         TF_LITE_ENSURE_STATUS(BmmParams(ctx, node, 5, 3, 6, &L.bmm2));
         TF_LITE_ENSURE_STATUS(AddParams(ctx, node, 7, true, 0, false, 8, options["add1_act"].AsInt32(), &L.add1));
         TF_LITE_ENSURE_STATUS(AddParams(ctx, node, 11, true, 9, true, 12, options["add2_act"].AsInt32(), &L.add2));
-        L.ew_add1 = ew_params_addsub(L.add1, EwMode::Add);
-        L.ew_add2 = ew_params_addsub(L.add2, EwMode::Add);
-        TF_LITE_ENSURE(ctx, ew_supported(L.ew_add1) && ew_supported(L.ew_add2));
         TF_LITE_ENSURE_STATUS(PrepareAttention(ctx, node, options, L));
-        TF_LITE_ENSURE_STATUS(PrepareLn(ctx, node, 8, true, 12, 9, options, "ln1_quant", L.ln1));
-        TF_LITE_ENSURE_STATUS(PrepareLn(ctx, node, 12, true, 20, 0, options, "ln2_quant", L.ln2));
+        TF_LITE_ENSURE_STATUS(PrepareLn(ctx, node, 8, true, 12, 9, options, "ln1_quant", L.add1, L.ln1));
+        TF_LITE_ENSURE_STATUS(PrepareLn(ctx, node, 12, true, 20, 0, options, "ln2_quant", L.add2, L.ln2));
         L.cls_only = options["cls_only"].AsInt32() != 0;
         L.ffn_skip = L.fc[4].output_offset == -L.fc[5].input_offset;
         L.f2_kmajor = options["f2_kmajor"].AsInt32() != 0;
@@ -1587,55 +1644,49 @@ namespace
         auto B = [&](int i) { return GetTensorData<int32_t>(GetEvalInput(ctx, node, i)); };
         auto O = [&](int i) { return GetTensorData<int8_t>(GetEvalOutput(ctx, node, i)); };
         const auto* mask = GetTensorData<int8_t>(GetEvalInput(ctx, node, 8));
-        int8_t *out = O(0), *q = O(1), *k = O(2), *v = O(3), *scores = O(4), *probs = O(5), *ctxv = O(6),
+        int8_t *out = O(0), *q = O(1), *k = O(2), *scores = O(4), *probs = O(5), *ctxv = O(6),
                *attn = O(7), *add1 = O(8), *ln1 = O(9), *ffn1 = O(10), *ffn2 = O(11), *add2 = O(12);
         constexpr int TT = kTokens * kTokens;
 
-        PHASE_START();
-        // Pre-softmax classes of the kept columns.
-        int column_class[kTokens];
-        for (int j = 0; j < rows; ++j) column_class[j] = MaskIndex(mask[j]);
-        if (L.degenerate)
-        {
-            int value[kTokens];
-            for (int j = 0; j < rows; ++j) value[j] = L.pre[column_class[j] * 256];
-            SoftmaxRow(L.attn, value, rows, g_prob_row);
-        }
+        if (L.index == 0) PHASE(15); else PHASE_START();
         // The first layer writes back the whole D-cache: the CPU operators before
         // it may have left dirty lines over memory the NPU writes. Between layers
-        // the CPU writes no NPU-visible memory except the softmax row (and the
-        // LayerNorm fallback, which cleans after itself), so a whole-cache walk
-        // there would only cost time (it also invalidates the I-cache).
+        // the CPU writes no NPU-visible memory except the softmax row (cleaned
+        // below) and in the LayerNorm fallback, which cleans after itself, so a
+        // whole-cache walk there would only cost time (it also invalidates the
+        // I-cache).
         if (L.index == 0) npu_cache_clean();
-        else if (L.degenerate) npu_cache_clean_range(g_prob_row, sizeof(g_prob_row));
-        ew_config(6, L.ew_add1);
-        ew_config(7, L.ew_add2);
         const FullyConnectedParams* fc = L.fc;
-        // V is stored per 16-column block, [N/16][rows][16], so that P.V reads it
-        // k-major in merged bursts. An unaligned tensor keeps the [rows][N] layout.
-        const bool v_blocked = (reinterpret_cast<uintptr_t>(v) & 15) == 0;
-        auto v_gemm = [&]() {
-            NpuGemm g = Gemm(fc[2], x, kWidth, W(5), kWidth, false, B(6), v, v_blocked ? 16 : kWidth, rows, kWidth,
-                             kWidth);
-            if (v_blocked) g.out_block = rows * 16;
+        // V goes to g_v_blocked, so that P.V reads it k-major in merged bursts
+        // (the V tensor itself is not written). The V projection for the N
+        // columns from column n0, into the blocks from `block` on:
+        auto v_gemm = [&](int n0, int N, int block) {
+            NpuGemm g = Gemm(fc[2], x, kWidth, W(5) + n0 * kWidth, kWidth, false, B(6) + n0,
+                             g_v_blocked + block * rows * kNpuCols, kNpuCols, rows, kWidth, N);
+            g.out_block = rows * kNpuCols;
             return g;
         };
-        // P.V over the N columns of V that start at column n0 (a multiple of 16).
-        auto pv_gemm = [&](const int8_t* p, int ps, int n0, int8_t* dst, int T, int N) {
-            NpuGemm g = Gemm(L.bmm2, p, ps, v + (v_blocked ? n0 * rows : n0), v_blocked ? 16 : kWidth, true, nullptr,
+        // P.V over the N columns of V that start at block `block`.
+        auto pv_gemm = [&](const int8_t* p, int ps, int block, int8_t* dst, int T, int N) {
+            NpuGemm g = Gemm(L.bmm2, p, ps, g_v_blocked + block * rows * kNpuCols, kNpuCols, true, nullptr,
                              dst, kWidth, T, rows, N);
-            if (v_blocked) g.w_block = rows * 16;
+            g.w_block = rows * kNpuCols;
             return g;
         };
         PHASE(0);
         if (L.degenerate)
         {
             // V for the kept rows, one P.V row for all heads, one output projection row.
-            TF_LITE_ENSURE(ctx, Issue(v_gemm(), npu_x_resident(x, kWidth, kWidth, rows)));
-            // The issue returns with the last 16 commands of the V GEMM still
-            // queued. Only GEMMs are queued, so the row unit is idle: load the
-            // LayerNorm tables while they run.
-            LoadLn(L.ln1);
+            // The LayerNorm tables are written while V is computed (only GEMMs are
+            // queued, so the row unit is idle). The issue returns with the last 16
+            // commands still queued: meanwhile the CPU computes the softmax row.
+            LoadLnBegin(L.ln1);
+            TF_LITE_ENSURE(ctx, Issue(v_gemm(0, kWidth, 0), npu_x_resident(x, kWidth, kWidth, rows), LoadLnStep));
+            int value[kTokens];
+            for (int j = 0; j < rows; ++j) value[j] = L.pre[MaskIndex(mask[j]) * 256];
+            SoftmaxRow(L.attn, value, rows, g_prob_row);
+            npu_cache_clean_range(g_prob_row, sizeof(g_prob_row));
+            LoadLnEnd();
             PHASE(1);
             TF_LITE_ENSURE(ctx, Issue(pv_gemm(g_prob_row, 128, 0, ctxv, 1, kWidth)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, 1, kWidth, kWidth)));
@@ -1643,28 +1694,28 @@ namespace
         }
         else
         {
+            // K and V for the kept rows, Q for the rows this layer outputs. An
+            // issue returns with the GEMM's last 16 commands still queued: the
+            // softmax tables are written meanwhile, and the LayerNorm tables while
+            // V is issued (no row job is queued, so the row unit is idle).
+            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[1], x, kWidth, W(3), kWidth, false, B(4), k, kWidth, rows, kWidth, kWidth),
+                                      npu_x_resident(x, kWidth, kWidth, rows)));
             // Softmax table classes of the kept columns.
             int classes = 0;
             int used[kMaxClasses];
             int local[kTokens];
             for (int j = 0; j < rows; ++j)
             {
+                const int m = MaskIndex(mask[j]);
                 int c = 0;
-                while (c < classes && used[c] != column_class[j]) ++c;
+                while (c < classes && used[c] != m) ++c;
                 if (c == classes)
                 {
                     TF_LITE_ENSURE(ctx, classes < kMaxClasses);   // the row unit holds 4 mask values
-                    used[classes++] = column_class[j];
+                    used[classes++] = m;
                 }
                 local[j] = c;
             }
-            PHASE(4);
-            // K and V for the kept rows, Q for the rows this layer outputs. Each
-            // issue returns with the GEMM's last 16 commands still queued; the
-            // softmax and LayerNorm tables are written meanwhile (no row job is
-            // queued, so the row unit is idle).
-            TF_LITE_ENSURE(ctx, Issue(Gemm(fc[1], x, kWidth, W(3), kWidth, false, B(4), k, kWidth, rows, kWidth, kWidth),
-                                      npu_x_resident(x, kWidth, kWidth, rows)));
             for (int j = 0; j < rows; ++j) npu_row_table(kRowClass, j, local[j]);
             for (int c = 0; c < classes; ++c)
                 for (int s = 0; s < 256; ++s)
@@ -1674,8 +1725,10 @@ namespace
                 npu_row_table(kRowExp0, i, static_cast<uint32_t>(L.attn.exp0[i]));
                 npu_row_table(kRowAccum, i, static_cast<uint32_t>(L.attn.accum[i]));
             }
-            TF_LITE_ENSURE(ctx, Issue(v_gemm(), true));
-            LoadLn(L.ln1);
+            LoadLnBegin(L.ln1);
+            for (int h = 0; h < kHeads; ++h)
+                TF_LITE_ENSURE(ctx, Issue(v_gemm(kHeadWidth * h, kHeadWidth, kHeadBlocks * h), true, LoadLnStep));
+            LoadLnEnd();
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[0], x, kWidth, W(1), kWidth, false, B(2), q, kWidth, R, kWidth, kWidth), R == rows));
             PHASE(5);
             for (int h = 0; h < kHeads; ++h)
@@ -1690,7 +1743,8 @@ namespace
                 TF_LITE_ENSURE(ctx, npu_row_smx_issue(scores + h * TT, kTokens, probs + h * TT, kTokens, R, rows, mono));
             PHASE(7);
             for (int h = 0; h < kHeads; ++h)
-                TF_LITE_ENSURE(ctx, Issue(pv_gemm(probs + h * TT, kTokens, 64 * h, ctxv + 64 * h, R, 64)));
+                TF_LITE_ENSURE(ctx, Issue(pv_gemm(probs + h * TT, kTokens, kHeadBlocks * h, ctxv + kHeadWidth * h, R,
+                                                  kHeadWidth)));
             TF_LITE_ENSURE(ctx, Issue(Gemm(fc[3], ctxv, kWidth, W(10), kWidth, false, B(11), attn, kWidth, R, kWidth, kWidth)));
             PHASE(8);
         }
@@ -1702,7 +1756,7 @@ namespace
         // Residual ADD + LayerNorm 1 in one row-unit job (tables loaded above).
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
         PHASE(3);
-        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln1, L.add1, 6, nullptr, attn, L.degenerate ? 0 : kWidth, x, add1,
+        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln1, L.add1, nullptr, attn, L.degenerate ? 0 : kWidth, x, add1,
                                        ln1, R, true, ffx));
         PHASE(9);
         const int w2s = L.f2_kmajor ? kWidth : kFfn;
@@ -1711,8 +1765,8 @@ namespace
             if (L.w2b)
             {
                 g.w = L.w2b;
-                g.w_stride = 16;
-                g.w_block = kFfn * 16;
+                g.w_stride = kNpuCols;
+                g.w_block = kFfn * kNpuCols;
             }
             return g;
         };
@@ -1720,11 +1774,14 @@ namespace
         // then reads only those (the others contribute (zp + offset) * w = 0).
         const NpuGemm ffn1_gemm =
             Gemm(fc[4], ln1, kWidth, W(16), kWidth, false, B(17), ffn1, kFfn, R, kWidth, kFfn);
+        // LayerNorm 2's tables are written while FFN1 is issued (LayerNorm 1 is
+        // done and no row job is queued until LayerNorm 2).
+        LoadLnBegin(L.ln2);
         // Not after the CPU redid LayerNorm 1: its rows are then only in DDR.
         if (ffx && npu_x_resident_small(ln1, kWidth, kWidth, R))
         {
             npu_ffx_record();
-            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, true));
+            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, true, LoadLnStep));
             PHASE(10);
             npu_ffx_apply(kFfn);
             TF_LITE_ENSURE(ctx, Issue(ffn2_gemm(kFfn), true));
@@ -1732,7 +1789,7 @@ namespace
         else
         {
             if (L.ffn_skip) npu_kskip_record(true);
-            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, npu_x_resident(ln1, kWidth, kWidth, R)));
+            TF_LITE_ENSURE(ctx, Issue(ffn1_gemm, npu_x_resident(ln1, kWidth, kWidth, R), LoadLnStep));
             int kept = kFfn;
             if (L.ffn_skip)
             {
@@ -1755,13 +1812,12 @@ namespace
             }
         }
         npu_kskip_off();
-        // LayerNorm 2 tables, while FFN2 runs (no row job is queued).
-        LoadLn(L.ln2);
+        LoadLnEnd();
         PHASE(11);
         // Residual ADD + LayerNorm 2.
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
         PHASE(12);
-        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln2, L.add2, 7, nullptr, ffn2, kWidth, ln1, add2, out, R, true));
+        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, L.ln2, L.add2, nullptr, ffn2, kWidth, ln1, add2, out, R, true));
         PHASE(13);
 #ifdef BERT_PHASE_PROF
         if (L.index == g_layer_count - 1) PhaseReport();
@@ -1793,10 +1849,10 @@ namespace
             {
                 npu_wait_flags();
                 const uint64_t t0 = perf_get_mcycle64();
-                npu_row_ew_issue(ln1, words * 4, ln1, words * 4, ffn1, words * 4, 125, words, 7);
+                npu_row_add_issue(ln1, words * 4, ln1, words * 4, ffn1, words * 4, 125, words);
                 npu_wait_flags();
                 const uint64_t t1 = perf_get_mcycle64();
-                printf("bench ew 125 rows x %d words %lu cycles\n", words, static_cast<unsigned long>(t1 - t0));
+                printf("bench add 125 rows x %d words %lu cycles\n", words, static_cast<unsigned long>(t1 - t0));
             }
         }
 #endif
@@ -1828,14 +1884,13 @@ namespace
         TF_LITE_ENSURE(ctx, (reinterpret_cast<uintptr_t>(GetTensorData<int8_t>(table)) & 3) == 0 &&
                                 (reinterpret_cast<uintptr_t>(GetTensorData<int8_t>(GetEvalInput(ctx, node, 2))) & 3) == 0);
         TF_LITE_ENSURE_STATUS(AddParams(ctx, node, 1, true, 2, false, 2, options["add_act"].AsInt32(), &d.add));
-        d.ew_add = ew_params_addsub(d.add, EwMode::Add);
-        TF_LITE_ENSURE(ctx, ew_supported(d.ew_add));
-        return PrepareLn(ctx, node, 2, true, 3, 0, options, "ln_quant", d.ln);
+        return PrepareLn(ctx, node, 2, true, 3, 0, options, "ln_quant", d.add, d.ln);
     }
 
     TfLiteStatus EmbedEval(TfLiteContext* ctx, TfLiteNode* node)
     {
         const auto& d = *static_cast<const EmbedData*>(node->user_data);
+        PHASE_START();
         const auto* table_t = GetEvalInput(ctx, node, 0);
         const auto* table = GetTensorData<int8_t>(table_t);
         const int vocab = table_t->dims->data[0];
@@ -1868,8 +1923,9 @@ namespace
         for (int i = 0; i < rows; ++i) rows_a[i] = table + ids[i] * kWidth;
         npu_cache_clean();
         TF_LITE_ENSURE(ctx, npu_wait_flags() == 0);
-        ew_config(6, d.ew_add);
-        return RunAddLn(ctx, d.ln, d.add, 6, rows_a, nullptr, 0, pos, added, out, rows);
+        TF_LITE_ENSURE_STATUS(RunAddLn(ctx, d.ln, d.add, rows_a, nullptr, 0, pos, added, out, rows));
+        PHASE(14);
+        return kTfLiteOk;
     }
 } // namespace
 

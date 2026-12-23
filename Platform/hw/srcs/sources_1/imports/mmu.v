@@ -26,7 +26,9 @@ module mmu
     ,output         lsu_out_valid_o
 
     // Dcache Interface
-    ,input  [31:0]  dcache_in_value_i
+    ,input  [31:0]  dcache_in_value0_i   // the two ways' words and the way select
+    ,input  [31:0]  dcache_in_value1_i
+    ,input          dcache_in_sel_i
     ,input          dcache_in_valid_i
 
     ,output [31:0]  dcache_addr_o
@@ -69,7 +71,7 @@ wire d_cachable_w;
 wire d_cachable;
 reg d_cacheable_pre;    // select current input is cdma or dcache
 reg d_valid;
-reg [31:0] data_i;
+reg [31:0] data0_i, data1_i;
 
 generate 
 if(SUPPORT_CDMA) begin : gen_cdma_support
@@ -96,10 +98,12 @@ endgenerate
 always @(*)begin
     if(d_cacheable_pre)begin
         d_valid = dcache_in_valid_i;
-        data_i = dcache_in_value_i;
+        data0_i = dcache_in_value0_i;
+        data1_i = dcache_in_value1_i;
     end else begin
         d_valid = cdma_valid_i;
-        data_i = cdma_data_i;
+        data0_i = cdma_data_i;       // both, so the way select does not matter
+        data1_i = cdma_data_i;
     end
 end
 
@@ -126,7 +130,9 @@ mmu_cache_ctrl u_mmu_cache_ctrl(
     .mmu_dcache_mask_o(dcache_mask_o),
     .mmu_dcachable_o  (d_cachable_w),
     .dcache_mmu_valid_i(d_valid),
-    .dcache_wb_data_i(data_i),
+    .dcache_wb_data0_i(data0_i),
+    .dcache_wb_data1_i(data1_i),
+    .dcache_wb_sel_i (dcache_in_sel_i),
 
     .mmu_dma_rd_o (cdma_rd_o),
     .mmu_dma_wr_o (cdma_wr_o)

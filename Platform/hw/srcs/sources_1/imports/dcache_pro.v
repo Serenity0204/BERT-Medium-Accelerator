@@ -32,16 +32,19 @@ module dcache_pro(
 	input [8:0] cpu_idx_fast_i,
 	input [8:0] cpu_idx_slow_i,
 	input cpu_idx_sel_i,
+	// word offset of MEM.v's fast access, held until it retires; only the
+	// outputs of the fast extraction (cpu_raw*, cpu_byp*) use it
+	input [2:0] cpu_ofs_fast_i,
     input [31:0]cpu_data_i,
     input [3:0]mask_i,
     input cpu_req_wr,
     input cpu_req_rd,
-	output reg [31:0]cpu_data_o,
 	output [31:0]cpu_data0_o,     // way 0 and way 1 words and the way select:
-	output [31:0]cpu_data1_o,     // cpu_data_o == cpu_data_sel_o ? cpu_data1_o : cpu_data0_o
+	output [31:0]cpu_data1_o,     // the CPU read word is cpu_data_sel_o ? cpu_data1_o : cpu_data0_o
 	output cpu_data_sel_o,
-	// the parts of cpu_data0_o / cpu_data1_o, for MEM.v's extraction (100 MHz):
-	// cpu_dataN_o byte b == cpu_bypN_o[b] ? cpu_byp_data_o byte b : cpu_rawN_o byte b
+	// the parts of the two ways' words at cpu_ofs_fast_i, for MEM.v's extraction
+	// (100 MHz): byte b is cpu_bypN_o[b] ? cpu_byp_data_o byte b : cpu_rawN_o byte b.
+	// In the cycles a fast access completes they make up cpu_data0_o / cpu_data1_o.
 	output [31:0]cpu_raw0_o,
 	output [31:0]cpu_raw1_o,
 	output [3:0]cpu_byp0_o,
@@ -634,9 +637,6 @@ module dcache_pro(
 			// data_o_sel <= match1;
     // end
     
-    always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
-    end
     assign cpu_data0_o = cpu_data_o0;
     assign cpu_data1_o = cpu_data_o1;
     assign cpu_data_sel_o = match1;
@@ -684,6 +684,9 @@ module dcache_pro(
     wire [31:0] byp_word = byp_din0[{cache_ofs_i, 5'd0} +: 32];
     wire [31:0] raw0, raw1;
     wire [3:0] byp0, byp1;
+    // the same at the fast path's offset: no path from cpu_daddr_i
+    wire [31:0] raw0_f, raw1_f;
+    wire [3:0] byp0_f, byp1_f;
     genvar b;
     generate
         for (b = 0; b < 4; b = b + 1) begin : byp_merge
@@ -691,11 +694,11 @@ module dcache_pro(
             assign cpu_data_o1[8*b +: 8] = byp1[b] ? byp_word[8*b +: 8] : raw1[8*b +: 8];
         end
     endgenerate
-    assign cpu_raw0_o = raw0;
-    assign cpu_raw1_o = raw1;
-    assign cpu_byp0_o = byp0;
-    assign cpu_byp1_o = byp1;
-    assign cpu_byp_data_o = byp_word;
+    assign cpu_raw0_o = raw0_f;
+    assign cpu_raw1_o = raw1_f;
+    assign cpu_byp0_o = byp0_f;
+    assign cpu_byp1_o = byp1_f;
+    assign cpu_byp_data_o = byp_din0[{cpu_ofs_fast_i, 5'd0} +: 32];
 
     // The valid, dirty and LRU bits are also written one cycle late: their
     // write enables came straight from the tag compare and ended on the
@@ -740,9 +743,12 @@ module dcache_pro(
         .tag_i(cache_tag_i),
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
+        .word_offset_f(cpu_ofs_fast_i),
         .cpu_data_i(cache_cpu_data_i),
         .raw_o(raw0),
         .byp_o(byp0),
+        .raw_f_o(raw0_f),
+        .byp_f_o(byp0_f),
         .byp_din_o(byp_din0),
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
@@ -769,9 +775,12 @@ module dcache_pro(
         .tag_i(cache_tag_i),
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
+        .word_offset_f(cpu_ofs_fast_i),
         .cpu_data_i(cache_cpu_data_i),
         .raw_o(raw1),
         .byp_o(byp1),
+        .raw_f_o(raw1_f),
+        .byp_f_o(byp1_f),
         .byp_din_o(byp_din1),
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),

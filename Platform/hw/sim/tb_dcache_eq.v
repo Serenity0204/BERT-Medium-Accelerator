@@ -25,14 +25,26 @@ module tb;
     `OUTS(b_)
 `define CONN(p) .clk(clk), .rst_n(rst_n), .cpu_daddr_i(addr), .cpu_idx_fast_i(idx_fast), \
     .cpu_idx_slow_i(idx_slow), .cpu_idx_sel_i(idx_sel), .cpu_data_i(wdata), .mask_i(mask), \
-    .cpu_req_wr(req_wr), .cpu_req_rd(req_rd), .cpu_data_o(p``rdata), .cpu_data0_o(p``data0), \
+    .cpu_req_wr(req_wr), .cpu_req_rd(req_rd), .cpu_data0_o(p``data0), \
     .cpu_data1_o(p``data1), .cpu_data_sel_o(p``sel), .dcache_rdy_o(p``rdy), .dcache_data_vld_o(p``dvld), \
     .d_exception(p``exc), .hit_o(p``hit), .invalidate_i(inval), .flush_i(flush), .writeback_i(wback), \
     .clean_all_i(clean_all), .clean_done_o(p``cdone), .mem_addr(p``maddr), .rm_rdy(rm_rdy), \
     .rm_data(rm_data), .rm_success(rm_success), .rm_complete(rm_complete), .rm_vld(p``rmv), \
     .wm_rdy(wm_rdy), .wm_data(p``wmd), .wm_vld(p``wmv), .wm_success(wm_success), .wm_complete(wm_complete)
+    assign a_rdata = a_sel ? a_data1 : a_data0;
+    assign b_rdata = b_sel ? b_data1 : b_data0;
+    // the fast path's words: at the request's own offset they make up data0/1
+    wire [2:0] ofs_fast = addr[4:2];
+    wire [31:0] raw0, raw1, byp_data, fast0, fast1;
+    wire [3:0] byp0, byp1;
+    genvar b;
+    for (b = 0; b < 4; b = b + 1) begin : fast
+        assign fast0[8*b +: 8] = byp0[b] ? byp_data[8*b +: 8] : raw0[8*b +: 8];
+        assign fast1[8*b +: 8] = byp1[b] ? byp_data[8*b +: 8] : raw1[8*b +: 8];
+    end
     dcache_pro_ref u_ref (`CONN(a_));
-    dcache_pro     u_dut (`CONN(b_));
+    dcache_pro     u_dut (`CONN(b_), .cpu_ofs_fast_i(ofs_fast), .cpu_raw0_o(raw0), .cpu_raw1_o(raw1),
+        .cpu_byp0_o(byp0), .cpu_byp1_o(byp1), .cpu_byp_data_o(byp_data));
 
     reg [63:0] x;
     function [31:0] rnd(input [31:0] n);   // xorshift64*, 0 .. n-1
@@ -52,7 +64,7 @@ module tb;
         if (a_rdata !== b_rdata || a_data0 !== b_data0 || a_data1 !== b_data1 || a_sel !== b_sel ||
             a_rdy !== b_rdy || a_dvld !== b_dvld || a_exc !== b_exc || a_hit !== b_hit ||
             a_cdone !== b_cdone || a_maddr !== b_maddr || a_rmv !== b_rmv || a_wmv !== b_wmv ||
-            a_wmd !== b_wmd) begin
+            a_wmd !== b_wmd || (b_rdy && (fast0 !== b_data0 || fast1 !== b_data1))) begin
             errors = errors + 1;
             if (errors <= 5)
                 $display("ERROR cyc=%0d/%0d hit %b/%b vld %b/%b rdata %h/%h maddr %h/%h rm %b/%b wm %b/%b",
