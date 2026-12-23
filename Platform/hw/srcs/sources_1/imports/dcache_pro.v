@@ -40,6 +40,13 @@ module dcache_pro(
 	output [31:0]cpu_data0_o,     // way 0 and way 1 words and the way select:
 	output [31:0]cpu_data1_o,     // cpu_data_o == cpu_data_sel_o ? cpu_data1_o : cpu_data0_o
 	output cpu_data_sel_o,
+	// the parts of cpu_data0_o / cpu_data1_o, for MEM.v's extraction (100 MHz):
+	// cpu_dataN_o byte b == cpu_bypN_o[b] ? cpu_byp_data_o byte b : cpu_rawN_o byte b
+	output [31:0]cpu_raw0_o,
+	output [31:0]cpu_raw1_o,
+	output [3:0]cpu_byp0_o,
+	output [3:0]cpu_byp1_o,
+	output [31:0]cpu_byp_data_o,
     output dcache_rdy_o,
 	output reg dcache_data_vld_o,
 	output reg [1:0]d_exception,
@@ -118,6 +125,14 @@ module dcache_pro(
 	
     // replacement related parameter  //
     wire lru;
+	// The victim way of a miss, as lru one cycle earlier. A miss leaves IDLE on
+	// the same set and nothing writes the LRU bit between that IDLE cycle and
+	// the end of the miss (hits and RECOMP only, and RECOMP is its last state),
+	// so in WM .. RECOMP this equals lru. The states other than IDLE use it, so
+	// the LRU RAM read is not on the AXI address, refill write enable or store
+	// write enable paths.
+	reg vict_r;
+	always @(posedge clk) vict_r <= lru;
 	reg do_lru;
     wire is_dty = lru ? dty_1 : dty_0;
 
@@ -148,7 +163,10 @@ module dcache_pro(
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
 
-    reg [3:0]cs, ns;
+    // No FSM re-encoding: the next state is built below (cs_n) so that the tag
+    // compare results come into the last gate before the state register.
+    (* fsm_encoding = "none" *) reg [3:0]cs;
+    reg [3:0]ns;
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;
@@ -192,7 +210,7 @@ module dcache_pro(
 			hold_mask        <= 0;
 			hold_match0      <= 0;
             hold_match1      <= 0;end
-		else if(cs == IDLE)begin 
+		else if(idle_r)begin     // == (cs == IDLE)
 			hold_tag0        <= tag_0;
 			hold_tag1        <= tag_1;
 			hold_cpu_wr      <=  cpu_req_wr;
@@ -212,7 +230,7 @@ module dcache_pro(
         if(!rst_n)
             cs <= IDLE;
         else
-            cs <= ns;
+            cs <= cs_n;
     end
 
     // idle_r == (cs == IDLE) at all times (same edge, same ns, same reset
@@ -336,7 +354,7 @@ module dcache_pro(
 						data_vld = 1;
 					end
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
+						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {vict_r, ~vict_r};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
 						data_vld = ns == IDLE;
@@ -344,7 +362,7 @@ module dcache_pro(
 				    else if(wm_complete & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			RMEND : if(rm_complete & rm_success)begin
-					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
+					    mem_wr = {vict_r, ~vict_r};//lru ? 2'b10 : 2'b01;
 						wr_dty = mem_wr;
 						wr_vld = mem_wr;
 						vld_i = 1;
@@ -355,7 +373,7 @@ module dcache_pro(
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
+                        cpu_wr = {vict_r & hold_cpu_wr, ~vict_r & hold_cpu_wr};
                         do_lru = 1;
                         dty_i  = hold_cpu_wr;
                         wr_dty = cpu_wr;
@@ -433,7 +451,7 @@ module dcache_pro(
         
 		case(cs)
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						wr_dty_x = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
+						wr_dty_x = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {vict_r, ~vict_r};//lru ? 2'b10 : 2'b01;
 						wr_vld_x = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i_x = 0;
 						data_vld_x = ns_x == IDLE;
@@ -441,7 +459,7 @@ module dcache_pro(
 				    else if(wm_complete & ~wm_success)
 				        ;
 			RMEND : if(rm_complete & rm_success)begin
-					    mem_wr_x = {lru, ~lru};//lru ? 2'b10 : 2'b01;
+					    mem_wr_x = {vict_r, ~vict_r};//lru ? 2'b10 : 2'b01;
 						wr_dty_x = mem_wr_x;
 						wr_vld_x = mem_wr_x;
 						vld_i_x = 1;
@@ -452,7 +470,7 @@ module dcache_pro(
 						wr_dty_x = {walk_way, ~walk_way};
 			RECOMP: begin
                         //cpu_wr_x = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        cpu_wr_x = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
+                        cpu_wr_x = {vict_r & hold_cpu_wr, ~vict_r & hold_cpu_wr};
                         do_lru_x = 1;
                         dty_i_x  = hold_cpu_wr;
                         wr_dty_x = cpu_wr_x;
@@ -493,12 +511,21 @@ module dcache_pro(
                     ((ns_x == WM) || (ns_x == WMEND) || (ns_x == RM) || (ns_x == RMEND) || (ns_x == RECOMP));
     wire walk_n   = idle_r ? idl_c : ((ns_x == CL_SCAN) || (ns_x == CL_WM) || (ns_x == CL_WMEND));
     wire recomp_n = idle_r ? 1'b0 : (ns_x == RECOMP);
+    // The next state (== ns). From IDLE: CL_SCAN = 0111 on fence.i; otherwise
+    // WM = 0001 for a flush/writeback of a dirty match or a dirty victim,
+    // RM = 0011 for a clean miss, and IDLE = 0000.
+    (* keep = "true" *) wire [3:0] b_e = idle_r ? (idl_c ? 4'd7 : 4'd0) : ns_x;
+    (* keep = "true" *) wire e_cln = ~is_dty;
+    wire [3:0] cs_n;
+    assign cs_n[0] = b_e[0] | (e_fwb & dmatch) | (e_miss & ~match);
+    assign cs_n[1] = b_e[1] | (e_miss & ~match & e_cln);
+    assign cs_n[3:2] = b_e[3:2];
     // data_vld, the same way
     (* keep = "true" *) wire v_one = idle_r ? (~idl_f & invalidate_i) : data_vld_x;
     wire data_vld_f = v_one | (idle_r & ~idl_f & comp_mode & match) | (idle_r & idl_f & ~idl_c & ~dmatch);
 `ifndef SYNTHESIS
     always @(posedge clk) if (rst_n) begin
-        if (data_vld_f != data_vld || cpu_wr_f != cpu_wr || idle_n != (ns == IDLE) || recomp_n != (ns == RECOMP) ||
+        if (cs_n != ns || data_vld_f != data_vld || cpu_wr_f != cpu_wr || idle_n != (ns == IDLE) || recomp_n != (ns == RECOMP) ||
             held_n != ((ns == WM) || (ns == WMEND) || (ns == RM) || (ns == RMEND) || (ns == RECOMP)) ||
             walk_n != ((ns == CL_SCAN) || (ns == CL_WM) || (ns == CL_WMEND)) ||
             wr_dty_f != wr_dty || wr_vld_f != wr_vld || do_lru_f != do_lru ||
@@ -561,15 +588,9 @@ module dcache_pro(
 			cache_cpu_data_i = 0;end
 	end
 	
-	
-	// The victim way of a miss write-back, as lru one cycle earlier. WM is
-	// entered only from IDLE, on the same set, and nothing writes the LRU bit
-	// between that IDLE cycle and the end of WM (hits and RECOMP only), so in
-	// WM this equals lru. It keeps the LRU RAM read off the AXI address path.
-	reg vict_r;
-	always @(posedge clk) vict_r <= lru;
+
 `ifndef SYNTHESIS
-	always @(posedge clk) if (rst_n && cs == WM && vict_r != lru)
+	always @(posedge clk) if (rst_n && (cs == WM || cs == WMEND || cs == RM || cs == RMEND || cs == RECOMP) && vict_r != lru)
 		$display("DCACHE_VICT_MISMATCH t=%0t", $time);
 `endif
 
@@ -649,6 +670,33 @@ module dcache_pro(
         st_data <= cache_cpu_data_i;
     end
 
+    // 100 MHz: one write-data bus for both ways: the store data whenever one of
+    // them stores (the other then does not write), else the refill line. Only
+    // the store registers select it, not the refill condition or the victim way.
+    wire st_any = st_wr[0] | st_wr[1];
+    wire [255:0] din_bus = st_any ? {8{st_data}} : cache_mem_data_i;
+`ifndef SYNTHESIS
+    always @(posedge clk) if (rst_n && st_any && mem_wr != 2'b00)
+        $display("DCACHE_DIN_MISMATCH t=%0t", $time);
+`endif
+    // Both ways capture the same bypass words; way 0's are used.
+    wire [255:0] byp_din0, byp_din1;
+    wire [31:0] byp_word = byp_din0[{cache_ofs_i, 5'd0} +: 32];
+    wire [31:0] raw0, raw1;
+    wire [3:0] byp0, byp1;
+    genvar b;
+    generate
+        for (b = 0; b < 4; b = b + 1) begin : byp_merge
+            assign cpu_data_o0[8*b +: 8] = byp0[b] ? byp_word[8*b +: 8] : raw0[8*b +: 8];
+            assign cpu_data_o1[8*b +: 8] = byp1[b] ? byp_word[8*b +: 8] : raw1[8*b +: 8];
+        end
+    endgenerate
+    assign cpu_raw0_o = raw0;
+    assign cpu_raw1_o = raw1;
+    assign cpu_byp0_o = byp0;
+    assign cpu_byp1_o = byp1;
+    assign cpu_byp_data_o = byp_word;
+
     // The valid, dirty and LRU bits are also written one cycle late: their
     // write enables came straight from the tag compare and ended on the
     // distributed RAM write enables (90 MHz failing path). The write is
@@ -680,7 +728,7 @@ module dcache_pro(
         .st_idx(st_idx),
         .st_ofs(st_ofs),
         .st_mask(st_mask),
-        .st_data(st_data),
+        .din(din_bus),
         .mem_wr(mem_wr[0]),
 		.wr_vld(pw_vld[0]),
 		.wr_dty(pw_dty[0]),
@@ -693,8 +741,9 @@ module dcache_pro(
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
-        .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o0),
+        .raw_o(raw0),
+        .byp_o(byp0),
+        .byp_din_o(byp_din0),
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
         .dty_o(dty_0),
@@ -708,7 +757,7 @@ module dcache_pro(
         .st_idx(st_idx),
         .st_ofs(st_ofs),
         .st_mask(st_mask),
-        .st_data(st_data),
+        .din(din_bus),
         .mem_wr(mem_wr[1]),
 		.wr_vld(pw_vld[1]),
 		.wr_dty(pw_dty[1]),
@@ -721,8 +770,9 @@ module dcache_pro(
         .index(cache_idx_i),
         .word_offset(cache_ofs_i),
         .cpu_data_i(cache_cpu_data_i),
-        .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o1),
+        .raw_o(raw1),
+        .byp_o(byp1),
+        .byp_din_o(byp_din1),
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),
         .dty_o(dty_1),

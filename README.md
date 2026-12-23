@@ -12,21 +12,21 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 90 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 95 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 90 MHz (WNS +0.120 ns, WHS +0.008 ns) with the template's build script.
+All 5 public cases pass. Timing is met at 95 MHz (WNS +0.022 ns, WHS +0.008 ns) with the template's build script.
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 111 ms** (557 ms for all 5; 107 to 116 ms per sample, 10.0M cycles on average at 90 MHz) |
+| This design | **about 106 ms** (529 ms for all 5; 101 to 111 ms per sample, 10.1M cycles on average at 95 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
-Cycles per inference, measured on the board with the phase profiler (`APP_DEFINES=-DBERT_PHASE_PROF=1`, average of the 5 cases):
+Cycles per inference, measured on the board at 90 MHz with the phase profiler (`APP_DEFINES=-DBERT_PHASE_PROF=1`, average of the 5 cases):
 
 | Phase (8 layers together) | Cycles | Notes |
 |---|---|---|
@@ -210,6 +210,10 @@ The CPU's critical paths ran from the branch and D-cache decisions into the fron
 - `Frontend_top.v`, `PipelineCtrl.v`, `Backend_top.v`: a branch or jump redirect reaches the fetch unit one cycle later, from registers. In that extra cycle, ID is cleared again, so a wrong-path instruction fetched in the meantime is dropped. This takes the branch compare off the paths into the fetch PC, the instruction queues and the I-cache. A taken branch costs one more cycle.
 - `dcache_pro.v`, `MEM.v`: a load's byte or halfword is extracted from each way's data in parallel, and the way-hit signal picks the result last. Before, the way was chosen first and the extraction came after it.
 - `Exec.v`, `ForwardUnit.v`, `Backend_top.v`: the forwarding compares (EX rs against MEM and WB rd) are registered. Each match bit is computed a cycle early from the values the registers will hold next: an EX rs register loads the ID field when EX is enabled, the MEM rd register loads its input when MEM is enabled, and WB is enabled every cycle. Clears are left out: a cleared EX is a bubble, and a cleared MEM or WB register has its write enable at 0, which the select still checks.
+- `Register.v`: the register file is distributed RAM (two copies, one per read port) instead of flip-flops. One valid flip-flop per register makes a register read as its reset value until its first write after a reset. The register file has its own copy of the reset.
+- `BTB.sv`: the entries are distributed RAM. Only the valid bits are flip-flops with a reset, and an entry whose valid bit is clear is never used.
+- `MEM.v`, `SDPBRAMD.v`, `way_32Bx512.v`, `data_block32B.v`: the data RAM word and the write-bypass bytes go to the load extraction separately and are merged in its last gates, together with the way hit. The write-back result is selected in the same step.
+- `dcache_pro.v`: both ways share one write-data bus, the victim way of a miss is registered when the miss leaves IDLE (nothing changes the LRU bit until the miss ends), and the next state is written so that the tag compare enters the last gate.
 - `BranchUnit.v`, `Backend_top.v`: the branch flush is built with the three raw compares (equal, signed less, unsigned less) as the last inputs. The prediction, compare type, jump and `fence.i` terms are combined first, so only two logic levels follow the compare carry chains.
 - `dcache_pro.v`, `MEM.v`: the cache RAM index is selected in one step from the two registered addresses (the EX/MEM register and the MMU) and MEM's registered select, instead of through MEM's mux and then the cache's own. The held-miss and `fence.i` walk index is chosen in parallel.
 - `dcache_pro.v`: the registered state flags and the dirty, valid and LRU RAM writes come from forms in which the two way-match signals are the last inputs: in IDLE, explicit expressions; in the other states, a copy of the state machine without its IDLE branch, so it has no path from the tag compare. The original blocks still drive the state register and the other outputs, and a simulation-only check compares both forms every cycle.

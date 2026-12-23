@@ -40,11 +40,14 @@ localparam logic [1:0] WEAKLY_NOT_TAKEN   = 2'b01;
 localparam logic [1:0] WEAKLY_TAKEN       = 2'b10;
 localparam logic [1:0] STRONGLY_TAKEN     = 2'b11;
 
+// The entries are distributed RAM: one write port at update_index, read there
+// for the counter update and at lookup_index. Only the valid bits are
+// flip-flops with a reset; nothing reads an entry whose valid bit is clear.
 logic                 valid_array  [0:ENTRY_NUM-1];
-logic                 is_jump_array[0:ENTRY_NUM-1];
-logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
-logic [31:0]          target_array [0:ENTRY_NUM-1];
-logic [1:0]           counter_array[0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic                 is_jump_array[0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic [31:0]          target_array [0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic [1:0]           counter_array[0:ENTRY_NUM-1];
 logic [1:0]           update_counter_d;
 
 wire [INDEX_WIDTH-1:0] lookup_index =
@@ -125,6 +128,11 @@ always_ff @(posedge clk or negedge rst_n) begin
             valid_array[entry] <= 1'b0;
     end else if (u_en) begin
         valid_array[update_index]  <= 1'b1;
+    end
+end
+
+always_ff @(posedge clk) begin
+    if (u_en) begin
         is_jump_array[update_index] <= u_is_jump;
         tag_array[update_index]    <= update_tag;
         target_array[update_index] <= u_target;

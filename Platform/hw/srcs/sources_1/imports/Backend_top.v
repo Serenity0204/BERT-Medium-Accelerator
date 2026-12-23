@@ -712,7 +712,7 @@ wire        mem_dcache_idx_sel;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
-wire [31:0] mem_writeback_value;
+wire [31:0] mem_wb_result;         // WB's result, see MEM.v
 wire        mem_writeback_valid;
 
 // MEM.v's own occupancy -- valid for however long a dispatched access is
@@ -728,6 +728,8 @@ wire        mem_busy;
 wire        mem_confirmed_hit;
 wire [31:0] dcache_in_value_i, dcache_in_value0, dcache_in_value1;
 wire        dcache_in_sel;
+wire [31:0] dcache_in_raw0, dcache_in_raw1, dcache_in_byp_data;
+wire [ 3:0] dcache_in_byp0, dcache_in_byp1;
 wire        dcache_in_valid_i;
 wire        dcache_hit_o;
 
@@ -745,7 +747,8 @@ MEM m_MEM (
     .reg_mem_data_wr_i   (MEM_mem_data_wr), .reg_mem_mask_i      (MEM_mem_mask),
     .reg_mem_cacheable_i (MEM_mem_cacheable),
 
-    .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
+    .other_result_i        (MEM_result),
+    .wb_result_o           (mem_wb_result), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),
 
     .mem_busy_o          (mem_busy),
@@ -758,7 +761,9 @@ MEM m_MEM (
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i),
-    .dcache_resp_data0_i (dcache_in_value0), .dcache_resp_data1_i (dcache_in_value1), .dcache_resp_sel_i (dcache_in_sel), .dcache_resp_valid_i (dcache_in_valid_i),
+    .dcache_resp_data0_i (dcache_in_value0), .dcache_resp_data1_i (dcache_in_value1), .dcache_resp_sel_i (dcache_in_sel),
+    .dcache_raw0_i (dcache_in_raw0), .dcache_raw1_i (dcache_in_raw1), .dcache_byp0_i (dcache_in_byp0),
+    .dcache_byp1_i (dcache_in_byp1), .dcache_byp_data_i (dcache_in_byp_data), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
 
     .cdma_addr_o (cdma_addr), .cdma_data_o  (cdma_wdata),
@@ -805,7 +810,7 @@ wire        wb_pc_valid   = MEM_pc_valid;
 wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
-wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+wire [31:0] wb_result     = mem_wb_result;
 // Writeback.v's register input (WB_en = 1, WB_clear = 0: it loads every cycle).
 assign wb_wr_next_fwd     = wb_reg_wr_en & wb_pc_valid & wb_is_impl;
 
@@ -815,6 +820,8 @@ dcache_pro m_dcache (
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i),
     .cpu_data0_o (dcache_in_value0), .cpu_data1_o (dcache_in_value1), .cpu_data_sel_o (dcache_in_sel), .dcache_rdy_o      (),
+    .cpu_raw0_o (dcache_in_raw0), .cpu_raw1_o (dcache_in_raw1), .cpu_byp0_o (dcache_in_byp0),
+    .cpu_byp1_o (dcache_in_byp1), .cpu_byp_data_o (dcache_in_byp_data),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
     .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
     .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),

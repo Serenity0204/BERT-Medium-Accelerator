@@ -72,6 +72,9 @@ def straight(n):
 code, fixups = [], []
 def pc(): return len(code) * 4
 
+# Read every register before writing any: their values right after a reset
+for reg in range(0, 32, 2):
+    code.append(R(0, reg + 1, reg, 0, 0, 0x33))
 for reg in FREE + [5]:
     code += [U(r.getrandbits(20), reg, 0x37), I(r.randrange(-2048, 2048), reg, 0, reg, 0x13)]
 for i, reg in enumerate(BASES): code.append(U(0x60100 + 4 * i, reg, 0x37))

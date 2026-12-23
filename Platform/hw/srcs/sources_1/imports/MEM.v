@@ -59,7 +59,10 @@ module MEM
     ,input           reg_mem_cacheable_i // classified in Exec.v now, held by EX_MEM_Reg
 
     // ---- completion to WB -------------------------------------------------
-    ,output  [31:0]  mem_writeback_value_o
+    // WB's result: the completing access's value while mem_writeback_valid_o,
+    // else other_result_i (EX_MEM_Reg's own result)
+    ,input   [31:0]  other_result_i
+    ,output  [31:0]  wb_result_o
     ,output          mem_writeback_valid_o
     ,output          mem_hit_o          // dcache hit_o, observability only
 
@@ -97,6 +100,12 @@ module MEM
     ,input   [31:0]  dcache_resp_data0_i   // the two ways' words; dcache_resp_data_i is
     ,input   [31:0]  dcache_resp_data1_i   // dcache_resp_sel_i ? data1 : data0
     ,input           dcache_resp_sel_i
+    // the parts of data0/data1, see dcache_pro.v
+    ,input   [31:0]  dcache_raw0_i
+    ,input   [31:0]  dcache_raw1_i
+    ,input   [ 3:0]  dcache_byp0_i
+    ,input   [ 3:0]  dcache_byp1_i
+    ,input   [31:0]  dcache_byp_data_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
 
@@ -311,9 +320,74 @@ wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;            
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
 // The extraction runs on both ways' words and the way select (the late tag
-// compare) picks the result last, so the compare is not in front of the
-// byte select and sign extension. Same value as extracting from
-// dcache_resp_data_i.
+// compare) picks the result in the last gate. 100 MHz: the data RAM output is
+// the other late input, so everything known from registers (the mask, the load
+// type, the bytes that come from the RAM's write bypass and their data) is
+// collected first into "e" (bits already known) and "g" (which RAM byte still
+// counts) terms.
+//
+// Result byte 0 is data byte off; byte 1 is data byte off+1, but 0 for a byte
+// access; bytes 2 and 3 are the data's for a word access, else 0. A signed
+// load ORs ones above its sign bit (byte k's bit 7): bytes 1..3 for lb,
+// bytes 2..3 for lh.
+wire m_byte = reg_mem_mask_i == 4'b0001 || reg_mem_mask_i == 4'b0010 ||
+              reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1000;
+wire m_half = reg_mem_mask_i == 4'b0011 || reg_mem_mask_i == 4'b0110 || reg_mem_mask_i == 4'b1100;
+wire m_word = !m_byte && !m_half;
+wire [1:0] off = {reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1100 || reg_mem_mask_i == 4'b1000,
+                  reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110 || reg_mem_mask_i == 4'b1000};
+wire [1:0] off1 = off + 2'd1;           // used only when !m_byte
+wire [1:0] k = mem_fast_lh ? off1 : off;
+wire s_en = mem_fast_sign & (mem_fast_lb | (mem_fast_lh & ~m_byte));
+wire [31:0] bw = dcache_byp_data_i;
+
+wire [31:0] y [0:1];
+genvar w;
+generate
+    for (w = 0; w < 2; w = w + 1) begin : way
+        wire [31:0] raw = w ? dcache_raw1_i : dcache_raw0_i;
+        wire [ 3:0] bm  = w ? dcache_byp1_i : dcache_byp0_i;
+        // late: byte select on the RAM word
+        (* keep = "true" *) wire [7:0] rx0 = raw[{off, 3'b000} +: 8];
+        (* keep = "true" *) wire [7:0] rx1 = off == 2'd0 ? raw[15:8] : off == 2'd1 ? raw[23:16] : raw[31:24];
+        (* keep = "true" *) wire       rs  = raw[{k, 3'b111}];
+        // early
+        wire es = s_en & bm[k] & bw[{k, 3'b111}];          // sign bit from the bypass
+        wire sg = s_en & ~bm[k];                           // sign bit from the RAM
+        (* keep = "true" *) wire sg_hi = sg;
+        (* keep = "true" *) wire sg_lb = sg & mem_fast_lb;
+        (* keep = "true" *) wire g0 = ~bm[off];
+        (* keep = "true" *) wire g1 = ~m_byte & ~bm[off1];
+        (* keep = "true" *) wire g2 = m_word & ~bm[2];
+        (* keep = "true" *) wire g3 = m_word & ~bm[3];
+        (* keep = "true" *) wire [7:0] e0 = {8{bm[off]}} & bw[{off, 3'b000} +: 8];
+        (* keep = "true" *) wire [7:0] e1 = ({8{~m_byte & bm[off1]}} & bw[{off1, 3'b000} +: 8]) | {8{es & mem_fast_lb}};
+        (* keep = "true" *) wire [7:0] e2 = ({8{m_word & bm[2]}} & bw[23:16]) | {8{es}};
+        (* keep = "true" *) wire [7:0] e3 = ({8{m_word & bm[3]}} & bw[31:24]) | {8{es}};
+        assign y[w][ 7: 0] = e0 | ({8{g0}} & rx0);
+        assign y[w][15: 8] = e1 | ({8{g1}} & rx1) | {8{sg_lb & rs}};
+        assign y[w][23:16] = e2 | ({8{g2}} & raw[23:16]) | {8{sg_hi & rs}};
+        assign y[w][31:24] = e3 | ({8{g3}} & raw[31:24]) | {8{sg_hi & rs}};
+    end
+endgenerate
+
+// ---- merged completion: single source of truth for Backend_top.v ----
+assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
+                               fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
+// wb_result_o = mem_writeback_valid_o ? <value> : other_result_i, with the
+// fast path's late value in the last gate.
+(* keep = "true" *) wire take = mem_fast_active & dcache_resp_valid_i;
+(* keep = "true" *) wire [31:0] other =
+    take            ? 32'b0 :
+    mem_fast_active ? other_result_i :
+    fencei_active   ? (dcache_clean_done_i ? 32'b0 : other_result_i) :
+    lsu_writeback_valid ? lsu_writeback_value : other_result_i;
+(* keep = "true" *) wire [31:0] y0 = y[0];
+(* keep = "true" *) wire [31:0] y1 = y[1];
+assign wb_result_o = other | ({32{take}} & (dcache_resp_sel_i ? y1 : y0));
+
+`ifndef SYNTHESIS
+// The extraction as it was (mirrors lsu.v's), on the merged words.
 function [31:0] fast_extract(input [31:0] d, input [3:0] mask, input sign, input lb, input lh);
     reg [31:0] v;
     begin
@@ -335,14 +409,10 @@ function [31:0] fast_extract(input [31:0] d, input [3:0] mask, input sign, input
         fast_extract = v;
     end
 endfunction
-wire [31:0] mem_fast_value0 = fast_extract(dcache_resp_data0_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh);
-wire [31:0] mem_fast_value1 = fast_extract(dcache_resp_data1_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh);
-wire [31:0] mem_fast_value_r = dcache_resp_sel_i ? mem_fast_value1 : mem_fast_value0;
-
-// ---- merged completion: single source of truth for Backend_top.v ----
-assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
-                               fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
-assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r    :
-                               fencei_active   ? 32'b0               : lsu_writeback_value;
+always @(posedge clk_i) if (rst_i && take &&
+        (y[0] !== fast_extract(dcache_resp_data0_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh) ||
+         y[1] !== fast_extract(dcache_resp_data1_i, reg_mem_mask_i, mem_fast_sign, mem_fast_lb, mem_fast_lh)))
+    $display("EXTRACT_MISMATCH t=%0t mask=%b", $time, reg_mem_mask_i);
+`endif
 
 endmodule

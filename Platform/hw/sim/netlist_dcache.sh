@@ -10,9 +10,9 @@ V=${VIVADO:-/tools/Xilinx/Vivado/2024.1}
 W=${WORK:-$SIM/netlist_work}
 mkdir -p "$W/ref"
 F="dcache_pro way_32Bx512 lru_1b DistributedRAM data_block32B SDPBRAMD tag_block18b"
-for f in dcache_pro way_32Bx512 lru_1b; do
+for f in dcache_pro way_32Bx512 lru_1b data_block32B SDPBRAMD tag_block18b; do
     git show "${1:-7abe90b}:./../srcs/sources_1/imports/$f.v" |
-        sed -E 's/\b(dcache_pro|way_32Bx512|lru_1b)\b/\1_ref/g' > "$W/ref/${f}_ref.v"
+        sed -E 's/\b(dcache_pro|way_32Bx512|lru_1b|data_block32B|SDPBRAMD|tag_block18b)\b/\1_ref/g' > "$W/ref/${f}_ref.v"
 done
 cat > "$W/synth.tcl" <<TCL
 set_param general.maxThreads 4

@@ -10,9 +10,9 @@ S=${SRC:-$SIM/../srcs/sources_1/imports}
 REF=${1:-7abe90b}; CYC=${2:-2000000}; shift 2 2>/dev/null || shift $#
 W=${WORK:-$SIM/eq_work}
 rm -rf "$W"; mkdir -p "$W/ref"
-for f in dcache_pro way_32Bx512 lru_1b DistributedRAM; do
+for f in dcache_pro way_32Bx512 lru_1b DistributedRAM data_block32B SDPBRAMD tag_block18b; do
     git show "$REF:Platform/hw/srcs/sources_1/imports/$f.v" |
-        sed -E 's/\b(dcache_pro|way_32Bx512|lru_1b)\b/\1_ref/g' > "$W/ref/${f}_ref.v"
+        sed -E 's/\b(dcache_pro|way_32Bx512|lru_1b|data_block32B|SDPBRAMD|tag_block18b)\b/\1_ref/g' > "$W/ref/${f}_ref.v"
 done
 # DistributedRAM itself is unchanged: take the working tree's only
 rm "$W/ref/DistributedRAM_ref.v"

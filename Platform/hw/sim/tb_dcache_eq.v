@@ -63,6 +63,9 @@ module tb;
 
     // memory
     integer r_cnt = -1, w_cnt = -1, i;
+    // Refill lines are built here: Verilator 5.020 may not re-evaluate the
+    // logic fed by a wide vector that a task writes part by part.
+    reg [255:0] line;
     task memory;
         begin
             rm_complete = 0; wm_complete = 0;
@@ -71,7 +74,8 @@ module tb;
             if (r_cnt == 0) begin
                 rm_complete = 1; r_cnt = -1;
                 rm_success = rnd(20) != 0;
-                for (i = 0; i < 8; i = i + 1) rm_data[32*i +: 32] = rnd(32'hFFFFFFFF);
+                for (i = 0; i < 8; i = i + 1) line[32*i +: 32] = rnd(32'hFFFFFFFF);
+                rm_data = line;   // one assignment: see line's declaration
             end else if (r_cnt > 0) r_cnt = r_cnt - 1;
             if (w_cnt == 0) begin
                 wm_complete = 1; w_cnt = -1;

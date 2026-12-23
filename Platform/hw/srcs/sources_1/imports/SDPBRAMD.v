@@ -28,7 +28,11 @@ module SDPBRAMD #(
     input wire [ADDR_WIDTH-1:0] waddr,
     input wire [31:0] din,
     input wire [ADDR_WIDTH-1:0] raddr,
-    output reg [31:0] dout
+    output reg [31:0] dout,         // ram_dout with the bypass applied
+    // the parts of dout, for a reader that merges the bypass later (100 MHz)
+    output wire [31:0] raw_o,
+    output wire [3:0]  byp_we_o,
+    output wire [31:0] byp_din_o
 );
 
     localparam DEPTH = 1 << ADDR_WIDTH;
@@ -57,13 +61,17 @@ module SDPBRAMD #(
     reg [31:0] bypass_din;
     
     always @(posedge clk) begin
-        if (waddr == raddr) begin
+        // din is captured every cycle; it is used only where bypass_we is set
+        bypass_din <= din;
+        if (waddr == raddr)
             bypass_we <= we;
-            bypass_din <= din;
-        end else begin
+        else
             bypass_we <= 4'b0000;
-        end
     end
+
+    assign raw_o     = ram_dout;
+    assign byp_we_o  = bypass_we;
+    assign byp_din_o = bypass_din;
 
     always @(*) begin
         dout[7:0]   = bypass_we[0] ? bypass_din[7:0]   : ram_dout[7:0];
