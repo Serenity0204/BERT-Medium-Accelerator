@@ -12,17 +12,17 @@ make run
 Press `t` in the UART menu to run the test inputs and print cycle counts.
 
 - The firmware runs the custom model `Platform/sw/models/bert_npu.tflite` (see [Custom model](#custom-model-and-memory-layout)).
-- The clock is 95 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
+- The clock is 100 MHz (`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`).
 - Reprogram the FPGA before every firmware upload. A second upload onto a board that has already run firmware can corrupt memory.
 
 ## Result
 
-All 5 public cases pass. Timing is met at 95 MHz (WNS +0.022 ns, WHS +0.008 ns) with the template's build script.
+All 5 public cases pass. Timing is met at 100 MHz (WNS +0.025 ns, WHS +0.005 ns) with the template's build script.
 
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 106 ms** (529 ms for all 5; 101 to 111 ms per sample, 10.1M cycles on average at 95 MHz) |
+| This design | **about 101 ms** (504 ms for all 5; 97 to 105 ms per sample, 10.1M cycles on average at 100 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
