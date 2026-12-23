@@ -22,7 +22,7 @@ All 5 public cases pass. Timing is met at 100 MHz (WNS +0.025 ns, WHS +0.005 ns)
 | Version | Time per sample |
 |---|---|
 | Software only | about 89 s |
-| This design | **about 101 ms** (504 ms for all 5; 97 to 105 ms per sample, 10.1M cycles on average at 100 MHz) |
+| This design | **about 100 ms** (498 ms for all 5; 97 to 105 ms per sample, 10.0M cycles on average at 100 MHz) |
 
 The time per sample depends on the input, because the number of FFN2 columns and per-group k that the k-skip drops differs.
 
@@ -64,7 +64,7 @@ DDR runs on the memory controller's own clock, so a DDR access takes more CPU cy
 
 ### Graph changes
 
-The rewrite turns 358 operators into 19. All weights and quantization parameters are copied unchanged, except for the W2 layout described below.
+The rewrite turns 358 operators into 19. All weights and quantization parameters keep their values. Only their order changes, as described below (W2 layout and FFN neuron order).
 
 | Operator | Count | Replaces |
 |---|---|---|
@@ -77,6 +77,7 @@ The fused kernels are in `Platform/sw/project/bert_fusions.cc`. Each step uses t
 ### Custom memory layout
 
 - **FFN2 weights (W2) are stored k-major.** In the `.tflite`, each layer's [512][2048] W2 tensor is stored transposed, as [2048][512]. This lets the NPU skip a whole input channel by not reading its weight row (see k-skip below). The `f2_kmajor` option on `BertLayerInt8` records the layout.
+- **The hidden neurons of each FFN are reordered.** The rows of W1, the entries of its bias and the rows of the k-major W2 move together, by one fixed permutation per layer (`analysis/ffn_order.txt`). FFN2 sums over the neurons in exact INT32 arithmetic, so the outputs are the same for every input. The original model stores one scale per W1 row, but TFLM applies the first one to all rows, so neuron 0 keeps its place and the other scales move with their rows. The order puts neurons that are active together next to each other, so the rows the k-skip keeps form fewer and longer bursts. It was computed offline from the neurons that are active on the 5 public cases and on 24 random inputs. It is a constant of the model and does not depend on the input at run time.
 - **At run time, W2 is re-laid out per 16-column block.** Prepare copies each layer's k-major W2 into a static buffer as [32][2048][16] (`g_w2_blocked` in `bert_fusions.cc`, 1 MB per layer, 8 MB in all). One block's rows are then contiguous 16-byte rows, so the NPU reads a run of kept rows in one burst instead of one burst per row.
 - **The V projection's output is stored per 16-column block too**, as [32][T][16] (T tokens). P·V reads V as a k-major operand, so its rows of one block are contiguous and load in merged bursts.
 - All other tensors keep the normal TFLM layout in DDR. The NPU reads X rows (tokens) and W rows (output channels) directly from there.

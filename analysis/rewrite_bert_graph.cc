@@ -5,6 +5,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -406,6 +407,91 @@ namespace
         return begin0 && one && v[2][1] == 1;
     }
 
+    // FFN neuron order per encoder layer: new index -> original index (empty:
+    // keep the original order).
+    std::vector<std::vector<int>> g_ffn_order;
+
+    bool read_ffn_order(const char* path)
+    {
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream fields(line);
+            std::vector<int> order;
+            for (int v; fields >> v;) order.push_back(v);
+            std::vector<int> sorted = order;
+            std::sort(sorted.begin(), sorted.end());
+            for (size_t i = 0; i < sorted.size(); ++i)
+                if (sorted[i] != static_cast<int>(i)) return false;   // not a permutation
+            g_ffn_order.push_back(order);
+        }
+        return !g_ffn_order.empty();
+    }
+
+    // Reorder the hidden neurons of one FFN: rows of W1 [N][K], entries of
+    // bias1 [N] and columns of W2 [M][N] move together. FFN2 sums over the
+    // neurons in exact INT32 arithmetic, so its result does not change. The
+    // model stores one scale per row of W1, but TFLite Micro applies the first
+    // one to all rows. Neuron 0 therefore keeps its place, and the other scales
+    // move with their rows. False (nothing changed) when that does not hold or a
+    // buffer is shared.
+    bool reorder_ffn(ModelT& model, int w1, int b1, int w2, const std::vector<int>& order)
+    {
+        SubGraphT& graph = *model.subgraphs[0];
+        const size_t n = order.size();
+        if (n == 0 || order[0] != 0) return false;
+        for (int tensor : {w1, b1, w2})
+        {
+            if (tensor < 0) return false;
+            const TensorT& t = *graph.tensors[tensor];
+            if (t.buffer <= 0 || !t.quantization) return false;
+            for (size_t i = 0; i < graph.tensors.size(); ++i)
+                if (graph.tensors[i] && static_cast<int>(i) != tensor && graph.tensors[i]->buffer == t.buffer) return false;
+        }
+        TensorT &t1 = *graph.tensors[w1], &tb = *graph.tensors[b1];
+        const TensorT& t2 = *graph.tensors[w2];
+        if (t1.type != TensorType_INT8 || tb.type != TensorType_INT32 || t2.type != TensorType_INT8 ||
+            t1.shape.size() != 2 || t2.shape.size() != 2 || t1.shape[0] != static_cast<int>(n) ||
+            t2.shape[1] != static_cast<int>(n) || t2.quantization->quantized_dimension != 0)
+            return false;
+        for (const TensorT* t : {&t1, &tb})
+            if (t->quantization->quantized_dimension != 0 ||
+                (t->quantization->scale.size() != 1 && t->quantization->scale.size() != n) ||
+                t->quantization->zero_point.size() != t->quantization->scale.size())
+                return false;
+        // each buffer as [outer][n][size] bytes
+        auto permute = [&](int buffer, size_t outer, size_t size) {
+            auto& data = model.buffers[buffer]->data;
+            std::vector<uint8_t> out(data.size());
+            for (size_t o = 0; o < outer; ++o)
+                for (size_t i = 0; i < n; ++i)
+                    std::copy_n(&data[(o * n + order[i]) * size], size, &out[(o * n + i) * size]);
+            data.swap(out);
+        };
+        const size_t k = t1.shape[1], m = t2.shape[0];
+        if (model.buffers[t1.buffer]->data.size() != n * k || model.buffers[tb.buffer]->data.size() != n * 4 ||
+            model.buffers[t2.buffer]->data.size() != m * n)
+            return false;
+        permute(t1.buffer, 1, k);
+        permute(tb.buffer, 1, 4);
+        permute(t2.buffer, m, 1);
+        for (TensorT* t : {&t1, &tb})
+        {
+            QuantizationParametersT& q = *t->quantization;
+            if (q.scale.size() != n) continue;
+            const auto scale = q.scale;
+            const auto zero_point = q.zero_point;
+            for (size_t i = 0; i < n; ++i)
+            {
+                q.scale[i] = scale[order[i]];
+                q.zero_point[i] = zero_point[order[i]];
+            }
+        }
+        return true;
+    }
+
     // Store a 2-D int8 constant [N][K] as [K][N] (k-major), so that the NPU can
     // fetch the rows of the k it needs. False when its buffer is shared.
     bool transpose_weights(ModelT& model, int tensor)
@@ -427,7 +513,7 @@ namespace
         return true;
     }
 
-    bool fuse_layer(ModelT& model, int qkv, int code)
+    bool fuse_layer(ModelT& model, int qkv, int code, int layer)
     {
         SubGraphT& graph = *model.subgraphs[0];
         auto& ops = graph.operators;
@@ -527,6 +613,9 @@ namespace
         options.Int("add1_act", add_activation(model, add1));
         options.Int("add2_act", add_activation(model, add2));
         options.Int("cls_only", only_row0_used(model, ops[ln2]->outputs[0]) ? 1 : 0);
+        if (layer < static_cast<int>(g_ffn_order.size()) &&
+            !reorder_ffn(model, ops[fc1]->inputs[1], ops[fc1]->inputs[2], ops[fc2]->inputs[1], g_ffn_order[layer]))
+            std::cerr << "encoder layer " << layer << ": FFN order not applied\n";
         options.Int("f2_kmajor", transpose_weights(model, ops[fc2]->inputs[1]) ? 1 : 0);
         options.EndMap(map);
 
@@ -577,7 +666,7 @@ namespace
         int layers = 0, mask = -1;
         for (size_t i = 0; i < graph.operators.size(); ++i)
         {
-            if (is_custom(model, i, bert_fusion::kQkv) && fuse_layer(model, i, layer))
+            if (is_custom(model, i, bert_fusion::kQkv) && fuse_layer(model, i, layer, layers))
             {
                 ++layers;
                 if (mask < 0) mask = graph.operators[i]->inputs[8];
@@ -625,13 +714,26 @@ namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 3 && (argc != 5 || std::string(argv[3]) != "--header"))
+    const char* header = nullptr;
+    const char* ffn_order = nullptr;
+    bool usage = argc < 3 || argc % 2 == 0;
+    for (int i = 3; i + 1 < argc; i += 2)
     {
-        std::cerr << "usage: rewrite_bert_graph INPUT OUTPUT [--header PATH]\n";
+        const std::string option = argv[i];
+        if (option == "--header") header = argv[i + 1];
+        else if (option == "--ffn-order") ffn_order = argv[i + 1];
+        else usage = true;
+    }
+    if (usage)
+    {
+        std::cerr << "usage: rewrite_bert_graph INPUT OUTPUT [--header PATH] [--ffn-order PATH]\n";
         return 1;
     }
-
-    const char* header = argc == 5 ? argv[4] : nullptr;
+    if (ffn_order && !read_ffn_order(ffn_order))
+    {
+        std::cerr << "could not read a neuron order from " << ffn_order << '\n';
+        return 1;
+    }
     if (same_file(argv[1], argv[2]) ||
         (header && (same_file(header, argv[1]) || same_file(header, argv[2]))))
     {
